@@ -1,9 +1,10 @@
-import { api, h } from "./dom.js";
+import { h } from "./dom.js";
 import { load, loadGame, settled } from "./store.js";
 import { planPage } from "./plan.js";
 import { projectionsPage } from "./projections.js";
 import { settingsPage } from "./settings.js";
 import { simulationsPage } from "./simulations.js";
+import { SOLVERS, choose, chosen } from "./solvers.js";
 import { teamPage } from "./team.js";
 
 const PAGES = { plan: planPage, projections: projectionsPage, team: teamPage, settings: settingsPage, simulations: (page, ...rest) => simulationsPage(page, { start }, ...rest) };
@@ -30,21 +31,22 @@ async function show() {
   try { await PAGES[wanted](place, ...rest); } catch (e) { say(e.message); }
 }
 
-let watching = false;
+/** The solver at work, or null. */
+let busy = null;
 
-/** Follows the job until it ends. */
-async function watch(job) {
-  if (watching) return;
-  watching = true;
+/** Follows the job of `solver` until it ends. */
+async function watch(solver, job) {
+  if (busy) return;
+  busy = solver;
   try {
     while (job.state === "running") {
-      $("solve").disabled = true;
+      $("solve").disabled = $("where").disabled = true;
       $("stop").hidden = false;
       const last = job.log.trim().split("\n").at(-1);
       $("job").textContent = `${job.kind === "simulate" ? "Simulating" : "Solving"}, ${Math.round(job.seconds)} s`;
       $("job").title = last;
       await new Promise((done) => setTimeout(done, 1000));
-      job = await api("job");
+      job = await solver.status();
     }
     if (job.state === "failed") say(job.kind === "simulate" ? "The simulation failed." : "There is no plan.", job.log);
     if (job.state === "stopped") $("job").textContent = "Stopped";
@@ -59,9 +61,9 @@ async function watch(job) {
     $("job").textContent = "";
   } finally {
     if (job.state === "failed") $("job").textContent = "";
-    $("solve").disabled = false;
+    $("solve").disabled = $("where").disabled = false;
     $("stop").hidden = true;
-    watching = false;
+    busy = null;
   }
 }
 
@@ -71,18 +73,21 @@ async function start(order) {
   document.activeElement?.blur();
   try {
     await settled();
-    watch(await api("job", { method: "POST", body: JSON.stringify(order) }));
+    const solver = SOLVERS[$("where").querySelector(":checked").value];
+    watch(solver, await solver.start(order));
   } catch (e) { say(e.message); }
 }
 
 $("solve").addEventListener("click", () => start({ kind: "solve" }));
-$("stop").addEventListener("click", () => api("job", { method: "DELETE" }).catch((e) => say(e.message)));
+$("stop").addEventListener("click", () => busy?.stop().catch((e) => say(e.message)));
+$("where").querySelector(`[value=${chosen()}]`).checked = true;
+$("where").addEventListener("change", (e) => choose(e.target.value));
 addEventListener("hashchange", show);
 
 try {
   await load();
   await loadGame().catch((e) => say(`Player names are missing: ${e.message}`));
   await show();
-  const job = await api("job");
-  if (job.state === "running") watch(job);
+  const job = await SOLVERS.server.status();
+  if (job.state === "running") watch(SOLVERS.server, job);
 } catch (e) { say(e.message); }

@@ -23,6 +23,11 @@
   <div class="run">
     <span id="job" role="status"></span>
     <button id="stop" hidden>Stop</button>
+    <fieldset id="where" class="switch">
+      <legend>Solve in</legend>
+      <label title="LinSolve runs in the program that serves this page, on every core"><input type="radio" name="solver" value="server">Server</label>
+      <label title="LinSolve runs in this page as WebAssembly, on one core for each solve"><input type="radio" name="solver" value="browser">Browser</label>
+    </fieldset>
     <button id="solve" class="primary">Solve</button>
   </div>
 </header>

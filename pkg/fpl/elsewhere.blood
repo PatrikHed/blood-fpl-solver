@@ -1,0 +1,70 @@
+/// Plans from a LinSolve that runs elsewhere, such as in the browser: it gets `Planner.to_mps` and
+/// sends back an `Answer`.
+namespace fpl
+
+/// What LinSolve's JavaScript wrapper says about a model. The numbers are null without a solution.
+@derive(std.Json) pub struct Answer {
+    /// `optimal`, `infeasible`, `unbounded`, `time_limit`, `node_limit` or `unproved`.
+    pub status: str
+    pub objective: Option<f64> = .None
+    pub bound: Option<f64> = .None
+    pub seconds: f64 = 0.0
+    /// By the name of the variable. Those left out are zero.
+    pub values: Map<str, f64> = Map.new()
+}
+
+/// How far a value may be from what the model allows, as LinSolve calculates with rounding too.
+priv const SLACK: f64 = 1e-6
+
+/// Like `Planner.next`, with an answer to the model as it is now. An answer that breaks the model
+/// is refused.
+pub fn Planner.next_from(mut b: Planner, pool: Pool, s: Settings, a: Answer) -> Option<Plan> fails { Unsolvable } {
+    let answer = b.solution_of(a)?
+    b.take(pool, s, answer)?
+}
+
+priv fn Planner.solution_of(b: Planner, a: Answer) -> linsolve.Solution fails { Unsolvable } {
+    let word: view str = a.status
+    let status = match word {
+        "optimal" => linsolve.Status.Optimal
+        "infeasible" => linsolve.Status.Infeasible
+        "unbounded" => linsolve.Status.Unbounded
+        "time_limit" => linsolve.Status.TimeLimit
+        "node_limit" => linsolve.Status.NodeLimit
+        "unproved" => linsolve.Status.Unproved
+        _ => fail Unsolvable { reason: "LinSolve answered something unexpected: $word" }
+    }
+    let values: Vec<f64> = if a.objective is .Some(_) { b.values_of(a)? } else { [] }
+    linsolve.Solution {
+        status,
+        objective: a.objective ?? std.f64.NAN,
+        bound: a.bound ?? linsolve.INF,
+        values: move values, row_values: [], duals: [], reduced_costs: [],
+        nodes: 0, iterations: 0, seconds: a.seconds,
+    }
+}
+
+/// The values in the order of the model, once they are known to satisfy it.
+priv fn Planner.values_of(b: Planner, a: Answer) -> Vec<f64> fails { Unsolvable } {
+    let m: view linsolve.Model = b.model
+    let known: u64 = 0
+    let out: Vec<f64> = []
+    let sound = true
+    for j in 0..m.var_count() {
+        let x = 0.0
+        if a.values.lookup(m.var_names[j]) is .Some(v) {
+            x = v
+            known += 1
+        }
+        if m.integer[j] {
+            if !((x - x.round()).abs() <= SLACK) { sound = false }
+            x = x.round()
+        }
+        if !(x >= m.lower[j] - SLACK && x <= m.upper[j] + SLACK) { sound = false }
+        out.push(x)
+    }
+    if !sound || known != a.values.len() || !(m.to_problem().row_error(out) <= SLACK) {
+        fail Unsolvable { reason: "the answer from LinSolve does not fit the model" }
+    }
+    out
+}

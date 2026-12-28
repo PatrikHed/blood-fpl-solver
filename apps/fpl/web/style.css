@@ -39,8 +39,16 @@ nav { display: flex; gap: 2px; overflow-x: auto; }
 nav a { padding: 6px 11px; border-radius: var(--r); color: var(--muted); text-decoration: none; }
 nav a:hover { color: var(--text); background: var(--sunken); }
 nav a[aria-current] { color: var(--accent); background: var(--accent-tint); font-weight: 600; }
-.run { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-#job { color: var(--muted); font-variant-numeric: tabular-nums; }
+.run { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: end; align-items: center; gap: 8px 10px; }
+.switch { display: flex; white-space: nowrap; align-items: center; margin: 0; padding: 2px; border: 0; border-radius: var(--r); background: var(--sunken); }
+.switch legend { float: left; padding: 0 8px; color: var(--muted); font-size: .85rem; }
+.switch label { padding: 4px 10px; border-radius: 4px; color: var(--muted); cursor: pointer; }
+.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.switch label:has(:checked) { background: var(--card); color: var(--text); font-weight: 600; box-shadow: 0 0 0 1px var(--line); }
+.switch label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.switch:disabled { opacity: .5; }
+.switch:disabled label { cursor: default; }
+#job { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 #message > div { display: grid; gap: 8px; min-width: 0; }
 #message { display: flex; justify-content: space-between; gap: 16px; align-items: start; padding: 10px 24px; background: var(--bad-tint); color: var(--bad); white-space: pre-wrap; }
 main { padding: 24px; }

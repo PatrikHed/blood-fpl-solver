@@ -180,7 +180,8 @@ priv fn Planner.add_meeting(mut b: Planner, pool: Pool, s: Settings, m: Meeting,
     let start = b.weeks[m.week].start.clone()
     let gw = pool.weeks[m.week]
     if policy == .Forbid {
-        let home = b.model.var("side_${gw}_${m.home}_${m.away}", upper: 1.0)
+        // A match may come twice, with other players. An answer from elsewhere goes by the names.
+        let home = b.model.var("side_${gw}_${m.home}_${m.away}_${pool.players[x[0]].id}", upper: 1.0)
         for i in x { b.row("side", start[i].le_expr(home)) }
         for j in y { b.row("side", start[j].plus(home).le(1.0)) }
         return

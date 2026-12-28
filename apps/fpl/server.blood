@@ -10,7 +10,7 @@ priv const MAX_BODY: u64 = 16_777_216
 
 @derive(Copy) priv enum Route {
     File, State, SaveSettings, Players, Team, SaveTeam, Check, Source, Import, DropSource,
-    Status, Start, Stop, Runs, Run, RunCsv, RunSvg, DropRun, Moves,
+    Status, Start, Stop, Simulation, Model, Answer, DropModel, Runs, Run, RunCsv, RunSvg, DropRun, Moves,
 }
 
 priv struct Address {
@@ -35,6 +35,10 @@ priv fn addresses() -> Vec<Address> {
         Address { method: .Get, path: "/api/job", route: .Status },
         Address { method: .Post, path: "/api/job", route: .Start },
         Address { method: .Delete, path: "/api/job", route: .Stop },
+        Address { method: .Post, path: "/api/simulations", route: .Simulation },
+        Address { method: .Post, path: "/api/models", route: .Model },
+        Address { method: .Post, path: "/api/models/{id}", route: .Answer },
+        Address { method: .Delete, path: "/api/models/{id}", route: .DropModel },
         Address { method: .Get, path: "/api/runs", route: .Runs },
         Address { method: .Get, path: "/api/runs/{name}", route: .Run },
         Address { method: .Delete, path: "/api/runs/{name}", route: .DropRun },
@@ -253,6 +257,7 @@ priv fn kind_of(file: str) -> str {
     if file.ends_with(".js") { return "text/javascript; charset=utf-8" }
     if file.ends_with(".css") { return "text/css; charset=utf-8" }
     if file.ends_with(".svg") { return "image/svg+xml" }
+    if file.ends_with(".wasm") { return "application/wasm" }
     "application/octet-stream"
 }
 
@@ -265,6 +270,8 @@ priv fn static_file(name: str) -> http.Response needs { std.sys.Fs } {
 pub layer Pages: http.App needs { std.sys.Host } {
     let job: std.sync.Shared<std.sync.Mutex<Job>> = std.sync.Shared.new(std.sync.Mutex.new(Job {}))
     defer end_job(move job)
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new(std.sync.Mutex.new(Desk {}))
+    defer clear_desk(move desk)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let list = addresses()
@@ -275,16 +282,16 @@ pub layer Pages: http.App needs { std.sys.Host } {
         if http.unmatched_response(req) is .Some(r) { return r }
         if !is_ours(req.header("host"), req.header("origin")) { return http.Response.error_json(403, "forbidden", "open this page at http://localhost") }
         let list = addresses()
-        let answer = try { answer_to(list[req.route_id().to_u64()].route, req, job)? } catch {
-            Stop { reason } => http.Response.error_json(400, "refused", reason)
+        let answer = try { answer_to(list[req.route_id().to_u64()].route, req, job, desk)? } catch {
+            Stop { reason } => refusal(reason)
         }
         answer
-            .with_header("content-security-policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+            .with_header("content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; frame-ancestors 'none'")
             .with_header("x-content-type-options", "nosniff")
     }
 }
 
-priv fn answer_to(route: Route, req: http.Request, job: std.sync.Shared<std.sync.Mutex<Job>>) -> http.Response needs { std.sys.Host } fails { Stop } {
+priv fn answer_to(route: Route, req: http.Request, job: std.sync.Shared<std.sync.Mutex<Job>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> http.Response needs { std.sys.Host } fails { Stop } {
     let first = ""
     std.enc.push_percent_decode(mut first, req.param(0) ?? "") catch { _ => fail Stop { reason: "the address is not valid" } }
     let body = std.text.from_utf8_lossy(req.body_bytes())
@@ -321,6 +328,25 @@ priv fn answer_to(route: Route, req: http.Request, job: std.sync.Shared<std.sync
             std.sync.Shared.with_mutex(job, { mut j => j.stop() })
             http.Response.no_content()
         }
+        .Simulation => {
+            let order = std.json.decode<StartOrder>(body) catch { _ => fail Stop { reason: "say what to run" } }
+            http.Response.json(200, Simulation.new(load_settings([])?, order.count, order.binaries)?)
+        }
+        .Model => {
+            let order = std.json.decode<ModelOrder>(body) catch { _ => fail Stop { reason: "say what to solve" } }
+            let draft = draft_of(order)?
+            http.Response.json(200, std.sync.Shared.with_mutex(desk, { mut k => k.take_in(move draft) }))
+        }
+        .Answer => {
+            let answer = std.json.decode<fpl.Answer>(body) catch { _ => fail Stop { reason: "this is not an answer from LinSolve" } }
+            let id = model_id(first)?
+            std.sync.Shared.with_mutex(desk, { mut k => try { http.Response.json(200, k.answer(id, answer)?) } catch { Stop { reason } => refusal(reason) } })
+        }
+        .DropModel => {
+            let id = model_id(first)?
+            std.sync.Shared.with_mutex(desk, { mut k => k.drop(id) })
+            http.Response.no_content()
+        }
         .Runs => http.Response.json(200, runs())
         .Run => http.Response.json(200, existing_run(first)?)
         .DropRun => {
@@ -340,6 +366,12 @@ priv fn answer_to(route: Route, req: http.Request, job: std.sync.Shared<std.sync
         .Moves => http.Response.json(200, moves(first)?)
     }
 }
+
+priv fn refusal(reason: str) -> http.Response { http.Response.error_json(400, "refused", reason) }
+
+priv fn model_id(text: str) -> u64 fails { Stop } { std.num.parse_u64(text) catch { _ => fail Stop { reason: "there is no such model" } } }
+
+priv fn clear_desk(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.release_mutex_with(move desk) { move _ => () } }
 
 /// Stops what still runs when the server ends.
 priv fn end_job(move job: std.sync.Shared<std.sync.Mutex<Job>>) needs { std.sys.Host } {

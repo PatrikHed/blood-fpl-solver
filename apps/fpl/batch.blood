@@ -67,11 +67,18 @@ priv fn noisy(seed: u64, source: Option<str>) -> str {
     o.finish().encode()
 }
 
-/// Solves `count` times with noise, to see which moves keep coming back.
-pub fn simulate(settings: str, s: fpl.Settings, count: u64, parallel: Option<u64>, binaries: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+/// A simulation that is ready to run: the name its runs are saved under, and the settings that
+/// each of them adds.
+@derive(std.Json) pub struct Simulation {
+    pub batch: str
+    pub layers: Vec<str>
+}
+
+/// `count` solves with noise of their own.
+pub fn Simulation.new(s: fpl.Settings, count: u64, binaries: bool) -> Simulation needs { std.sys.Host } fails { Stop } {
     if count == 0 || count > 10000 { fail Stop { reason: "choose between 1 and 10000 simulations" } }
     let seed = s.randomization_seed ?? std.sys.Clock.wall().ns.to_u64() % 1_000_000_000
-    let variants: Vec<str> = []
+    let layers: Vec<str> = []
     if binaries {
         if s.generate_binary_files { make_fixture_files(s)? }
         let sum = 0.0
@@ -80,15 +87,20 @@ pub fn simulate(settings: str, s: fpl.Settings, count: u64, parallel: Option<u64
         for name in s.binary_file_weights.keys_view() {
             let runs = ((s.binary_file_weights.get(name) ?? 0.0) / sum * count.to_f64()).round().to_u64()
             std.sys.Stdio.eprintln("$name: $runs simulations")
-            for _ in 0..runs { variants.push(noisy(seed + variants.len(), .Some(name.replace(".csv", "")))) }
+            for _ in 0..runs { layers.push(noisy(seed + layers.len(), .Some(name.replace(".csv", "")))) }
         }
-    } else { for _ in 0..count { variants.push(noisy(seed + variants.len(), .None)) } }
-    let batch = std.time.format_civil(now(), "%Y-%m-%d_%H-%M-%S")
+    } else { for _ in 0..count { layers.push(noisy(seed + layers.len(), .None)) } }
+    Simulation { batch: std.time.format_civil(now(), "%Y-%m-%d_%H-%M-%S"), layers: move layers }
+}
+
+/// Solves `count` times with noise, to see which moves keep coming back.
+pub fn simulate(settings: str, s: fpl.Settings, count: u64, parallel: Option<u64>, binaries: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let sim = Simulation.new(s, count, binaries)?
     let plans: Vec<fpl.Plan> = []
-    for r in solve_all(settings, variants, .Some(batch.clone()), parallel)? { if r is .Some(run) { for p in run.plans { plans.push(p.clone()) } } }
+    for r in solve_all(settings, sim.layers, .Some(sim.batch.clone()), parallel)? { if r is .Some(run) { for p in run.plans { plans.push(p.clone()) } } }
     if plans.is_empty() { fail Stop { reason: "no simulation found a plan" } }
     print_moves(plans, plans[0].weeks[0].gw, .Some(15))?
-    std.sys.Stdio.eprintln("These are saved. See them again with: sensitivity --batch $batch")
+    std.sys.Stdio.eprintln("These are saved. See them again with: sensitivity --batch ${sim.batch}")
 }
 
 /// Writes the projection files that `binary_fixture_settings` describes.

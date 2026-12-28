@@ -25,6 +25,13 @@ Then open http://localhost:8080.
 
 The Simulations page solves many times with noise on the projections and counts which moves keep coming back.
 
+The switch next to Solve chooses where LinSolve runs, for single solves and simulations:
+
+- **Server** runs it in the program you started, on every core.
+- **Browser** runs it in the page, as WebAssembly. Each solve has one core, and a simulation runs several at once. Keep the page open until it is done.
+
+Both find equally good plans, unless the time limit stops one of them first. The server makes the model either way, checks the browser's answer against it and saves the plan. Your browser remembers the choice. The command line always solves in the program itself.
+
 The server only listens on your own computer. It has no login, so don't put it on a network.
 
 ## Command line
@@ -73,6 +80,8 @@ Some things differ:
 | `pkg/fpl` | Settings, projections, the model and its answers. It cannot read files or use the network. |
 | `apps/fpl` | The command line, the FPL API and the web server |
 | `apps/fpl/web` | The web page. Plain HTML, CSS and JavaScript without a build step |
+
+`linsolve.js` and `linsolve.wasm` in `apps/fpl/web` are copies from [`apps/wasm`](https://github.com/PatrikHed/linsolve/tree/ca45993aeb04ec40541bbdff19c1a0ac9fb8543d/apps/wasm) in LinSolve, at the commit that `package.lock` names. Copy both again when you update LinSolve.
 
 ```sh
 blood check

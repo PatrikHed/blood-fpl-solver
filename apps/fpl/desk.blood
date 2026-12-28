@@ -1,0 +1,72 @@
+/// Solves that the browser does. The program makes the model, the page solves it with LinSolve as
+/// WebAssembly, and the program checks the answer and saves the plan. In between, the draft stays
+/// here, so that later solutions follow from the same model.
+namespace fpl_solver
+
+/// How many drafts to keep. A page that is closed leaves its own behind, and the oldest go first.
+/// The page solves no more than this at the same time.
+priv const MOST_DRAFTS: u64 = 32
+
+priv struct Entry {
+    id: u64
+    draft: Draft
+}
+
+pub struct Desk {
+    last: u64 = 0
+    entries: Vec<Entry> = []
+}
+
+/// What the page asks for: the user's settings with `layer` on top.
+@derive(std.Json) pub struct ModelOrder {
+    pub layer: str = "{}"
+    /// Marks the runs of a simulation.
+    pub batch: Option<str> = .None
+}
+
+/// What the page does next: solve `mps`, or show the `run` that is saved.
+@derive(std.Json) pub struct Step {
+    pub id: u64
+    pub mps: Option<str> = .None
+    /// The limits of the solve.
+    pub secs: f64
+    pub gap: f64
+    pub run: Option<str> = .None
+}
+
+priv fn Step.solve(id: u64, d: Draft) -> Step { Step { id, mps: .Some(d.planner.to_mps()), secs: d.settings.secs, gap: d.settings.gap } }
+
+/// Makes the model of an order.
+pub fn draft_of(o: ModelOrder) -> Draft needs { std.sys.Host } fails { Stop } {
+    if o.batch is .Some(b) { if !is_plain_name(b) { fail Stop { reason: "$b cannot be the name of a simulation" } } }
+    Draft.open(load_settings([QUIET.clone(), o.layer.clone()])?, o.batch.clone())?
+}
+
+/// Keeps a draft and says what to solve.
+pub fn Desk.take_in(mut k: Desk, move d: Draft) -> Step {
+    k.last += 1
+    let step = Step.solve(k.last, d)
+    k.entries.push(Entry { id: k.last, draft: move d })
+    if k.entries.len() > MOST_DRAFTS {
+        let oldest = k.entries[0].id
+        k.drop(oldest)
+    }
+    step
+}
+
+/// Takes the answer to the model of draft `id`. A draft whose answer is no good is gone.
+pub fn Desk.answer(mut k: Desk, id: u64, a: fpl.Answer) -> Step needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let gone = Stop { reason: "this solve was given up. Start it again." }
+    let i = k.entries.find_index({ e => e.id == id }) ?? fail gone.clone()
+    let Entry { draft: d, .. } = k.entries.remove(i) catch { _ => fail gone }
+    let found = d.planner.next_from(d.pool, d.settings, a) catch { fpl.Unsolvable { reason } => fail Stop { reason } }
+    if d.add(move found) {
+        let step = Step.solve(id, d)
+        k.entries.push(Entry { id, draft: move d })
+        return step
+    }
+    d.finish()?
+    Step { id, secs: 0.0, gap: 0.0, run: .Some(file_stem(d.run)) }
+}
+
+pub fn Desk.drop(mut k: Desk, id: u64) { k.entries.retain { e => e.id != id } }

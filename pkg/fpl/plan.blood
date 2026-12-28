@@ -85,6 +85,11 @@ pub fn Plan.worth_at(p: Plan, base: f64) -> f64 {
 /// The best plan that differs from those before it as the settings ask. None when there is none.
 pub fn Planner.next(mut b: Planner, pool: Pool, s: Settings) -> Option<Plan> needs { std.tasks.Tasks } fails { Unsolvable } {
     let answer = b.model.solve_parallel(time_limit: s.secs, gap: s.gap)
+    b.take(pool, s, answer)?
+}
+
+/// Makes a plan of an answer to the model, and rules it out for the next one.
+fn Planner.take(mut b: Planner, pool: Pool, s: Settings, answer: linsolve.Solution) -> Option<Plan> fails { Unsolvable } {
     if !answer.has_solution() {
         if answer.status == .Infeasible { return .None }
         fail Unsolvable { reason: "LinSolve stopped without a plan (${answer.status.label()}). Raise secs or shorten the horizon." }

@@ -253,3 +253,68 @@ test "a banned player leaves and a locked one comes" {
         assert other.weeks[0].sells[0].id == out
     }
 }
+
+/// What the browser does: reads the model as text, solves it and names what is not zero.
+priv fn answer_to(mps: str) -> Answer fails { linsolve.ParseError } {
+    let m = linsolve.read_mps(mps)?
+    let found = m.solve(gap: 0.0)
+    let values: Map<str, f64> = Map.new()
+    for j in 0..found.values.len() { if found.values[j] != 0.0 { values.insert(m.var_names[j].clone(), found.values[j]) } }
+    Answer { status: found.status.label(), objective: if found.has_solution() { .Some(found.objective) } else { .None }, bound: .Some(found.bound), values: move values }
+}
+
+test "a model solved elsewhere gives the same plans" {
+    let s = plain_settings(2)?
+    s.num_iterations = 3
+    let pool = small_pool(s)?
+    provide { std.tasks.PoolTasks } {
+        let here = Planner.new(pool, s)?
+        let there = Planner.new(pool, s)?
+        for _ in 0..3 {
+            let a = here.next(pool, s)? ?? fail Unsolvable { reason: "there is no plan" }
+            let sent = std.json.encode(answer_to(there.to_mps())?)
+            let b = there.next_from(pool, s, std.json.decode<Answer>(sent)?)? ?? fail Unsolvable { reason: "there is no plan" }
+            assert b.proved && b.gap < 1e-6
+            assert a.number == b.number && close(a.score, b.score)
+        }
+        s.num_transfers = .Some(40)
+        let none = Planner.new(pool, s)?
+        assert none.next_from(pool, s, answer_to(none.to_mps())?)? is .None
+    }
+}
+
+test "every variable has a name of its own" {
+    let s = plain_settings(2)?
+    s.double_defense_pick = true
+    s.chip_limits = ChipCounts { wc: 1, fh: 1, bb: 1, tc: 1 }
+    let (league, data) = small_data([10, 11])
+    let matches: Vec<Fixture> = [Fixture { event: .Some(10), team_h: 1, team_a: 2 }, Fixture { event: .Some(11), team_h: 2, team_a: 1 }]
+    for policy in [std.json.Value.Bool(true), std.json.Value.parse("\"penalty\"")?] {
+        s.no_opposing_play = policy.clone()
+        let pool = Pool.build(league, matches, small_team(league), data, s)?
+        assert pool.meetings.len() == 2
+        let planner = Planner.new(pool, s)?
+        let names: Set<str> = Set.new()
+        for name in planner.model.var_names { assert names.insert(name.clone()) }
+    }
+}
+
+test "answers that break the model are refused" {
+    let s = plain_settings(1)?
+    let pool = small_pool(s)?
+    let planner = Planner.new(pool, s)?
+    let good = answer_to(planner.to_mps())?
+    let someone = ""
+    for name in good.values.keys_view() { if name.starts_with("squad_") { someone = name.clone() } }
+    let changes: Vec<(str, f64)> = [(someone.clone(), 0.0), (someone.clone(), 0.5), (someone.clone(), 2.0), (someone.clone(), std.f64.NAN), ("nobody", 1.0)]
+    for change in changes {
+        let bad = Answer { status: "optimal", objective: good.objective, bound: good.bound, values: good.values.clone() }
+        bad.values.insert(change.0.clone(), change.1)
+        let refused = try {
+            let _ = planner.next_from(pool, s, bad)?
+            false
+        } catch { Unsolvable { .. } => true }
+        assert refused
+    }
+    assert planner.next_from(pool, s, good)? is .Some(_)
+}
