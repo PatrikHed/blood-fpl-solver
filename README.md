@@ -8,7 +8,7 @@ This is a fork of [open-fpl-solver](https://github.com/solioanalytics/open-fpl-s
 
 ## Getting started
 
-You need Blood 0.0.23. The workspace pins that version, and Blood downloads it if you have another one. You also need `curl`, which macOS and most Linux systems have.
+You need Blood 0.0.25. The workspace pins that version, and Blood downloads it if you have another one. You also need `curl`, which macOS and most Linux systems have.
 
 ```sh
 git clone https://github.com/PatrikHed/blood-fpl-solver.git
