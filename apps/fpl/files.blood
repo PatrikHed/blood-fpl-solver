@@ -1,0 +1,51 @@
+/// The project's folders. Every path is relative to the folder the program runs in.
+namespace fpl_solver
+
+pub const DATA: str = "data"
+pub const RESULTS: str = "data/results"
+pub const IMAGES: str = "data/images"
+pub const CACHE: str = ".cache"
+pub const USER_SETTINGS: str = "data/user_settings.json"
+pub const TEAM: str = "data/team.json"
+
+/// Why the program stops, in words for the user.
+@derive(Show) pub struct Stop { pub reason: str }
+
+/// The text of a file. None when there is no such file or it is not text.
+pub fn text_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { Stop } { save_bytes(path, text)? }
+
+/// Replaces a file in one go.
+pub fn save_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Stop } {
+    try {
+        let cut = path.rfind("/") catch { NotFound => 0 }
+        if cut > 0 { std.sys.Fs.make_dir_all(path[0..cut])? }
+        let draft = "$path.part"
+        std.sys.Fs.write(draft, bytes.to_vec())?
+        std.sys.Fs.rename(draft, path)?
+    } catch { _ => fail Stop { reason: "cannot write $path" } }
+}
+
+/// The files in `dir` that end in `suffix`, without it, by name.
+pub fn names_in(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    let out: Vec<str> = []
+    for e in entries { if e.name.ends_with(suffix) && !e.name.starts_with(".") { out.push(e.name[0..e.name.len() - suffix.len()].clone()) } }
+    out.sort()
+    out
+}
+
+/// Whether `name` is safe as the name of a file in a folder of ours.
+pub fn is_plain_name(name: str) -> bool {
+    if name == "" || name.len() > 120 || name.starts_with(".") { return false }
+    for c in name.chars() { if c < 32 || c == '/' || c == '\\' || c == ':' { return false } }
+    true
+}
+
+pub fn now() -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.local(t) catch { _ => std.time.utc(t) }
+}

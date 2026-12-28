@@ -1,0 +1,219 @@
+/// Many solves at once, each in a process of its own.
+namespace fpl_solver
+
+/// Every saved run, oldest first by name.
+pub fn saved_runs() -> Vec<fpl.Run> needs { std.sys.Fs } {
+    let out: Vec<fpl.Run> = []
+    for name in names_in(RESULTS, ".json") { if saved_run(name) is .Some(r) { out.push(r) } }
+    out
+}
+
+pub fn saved_run(name: str) -> Option<fpl.Run> needs { std.sys.Fs } {
+    let .Some(text) = text_at("$RESULTS/$name.json") else { return .None }
+    try { .Some(std.json.decode<fpl.Run>(text)?) } catch { _ => .None }
+}
+
+/// How many solves to run at once, and how many threads each may use.
+priv fn share_cores(wanted: Option<u64>, jobs: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let cores = std.num.max(std.tasks.Tasks.width(), 1)
+    let width = std.num.min(std.num.max(wanted ?? std.num.max(cores / 2, 1), 1), std.num.max(jobs, 1))
+    (width, std.num.max(cores / width, 1))
+}
+
+/// Solves with `settings` once for each of `variants`, and returns what each printed as JSON. A
+/// solve that fails gives None.
+priv fn solve_all(settings: str, variants: Vec<str>, batch: Option<str>, parallel: Option<u64>) -> Vec<Option<fpl.Run>> needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let id = "${std.sys.Clock.wall().ns}"
+    let base = "$CACHE/job-$id.json"
+    save(base, settings)?
+    let (width, threads) = share_cores(parallel, variants.len())
+    let me = std.sys.Process.self_path() catch { _ => fail Stop { reason: "cannot find the program to start again" } }
+    let commands: Vec<std.sys.Command> = []
+    for i in 0..variants.len() {
+        let extra = "$CACHE/job-$id-$i.json"
+        save(extra, variants[i])?
+        let c = std.sys.command("/usr/bin/env")
+        for a in ["BLOOD_THREADS=$threads", me.clone(), "solve", "--config", "$base;$extra", "--json", "yes"] { std.sys.arg(mut c, a.clone()) }
+        if batch is .Some(b) {
+            std.sys.arg(mut c, "--batch")
+            std.sys.arg(mut c, b)
+        }
+        commands.push(move c)
+    }
+    let outputs: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let trouble = std.sys.run_batch_each(commands, width, mut outputs, mut progress, { p, _ =>
+        std.sys.Stdio.eprintln("${p.completed} of ${p.total} done")
+        true
+    })
+    for i in 0..variants.len() { std.sys.Fs.remove("$CACHE/job-$id-$i.json") catch { _ => () } }
+    std.sys.Fs.remove(base) catch { _ => () }
+    if trouble is .Some(_) { fail Stop { reason: "cannot start the solves" } }
+    let runs: Vec<Option<fpl.Run>> = []
+    for o in outputs {
+        let run: Option<fpl.Run> = try { .Some(std.json.decode<fpl.Run>(o.stdout)?) } catch { _ => .None }
+        if run is .None { std.sys.Stdio.eprintln("A solve failed: ${o.stderr.trim()}") }
+        runs.push(move run)
+    }
+    runs
+}
+
+/// Settings for one simulation.
+priv fn noisy(seed: u64, source: Option<str>) -> str {
+    let o = std.json.object()
+    o.push("randomized", .Bool(true))
+    o.push("randomization_seed", std.json.Value.from_u64(seed))
+    if source is .Some(name) { o.push("datasource", std.json.Value.parse(std.json.encode(name)) ?? .Null) }
+    o.finish().encode()
+}
+
+/// Solves `count` times with noise, to see which moves keep coming back.
+pub fn simulate(settings: str, s: fpl.Settings, count: u64, parallel: Option<u64>, binaries: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    if count == 0 || count > 10000 { fail Stop { reason: "choose between 1 and 10000 simulations" } }
+    let seed = s.randomization_seed ?? std.sys.Clock.wall().ns.to_u64() % 1_000_000_000
+    let variants: Vec<str> = []
+    if binaries {
+        if s.generate_binary_files { make_fixture_files(s)? }
+        let sum = 0.0
+        for name in s.binary_file_weights.keys_view() { sum += s.binary_file_weights.get(name) ?? 0.0 }
+        if !(sum > 0.0) { fail Stop { reason: "binary_file_weights is empty: see data/binary_fixtures.md" } }
+        for name in s.binary_file_weights.keys_view() {
+            let runs = ((s.binary_file_weights.get(name) ?? 0.0) / sum * count.to_f64()).round().to_u64()
+            std.sys.Stdio.eprintln("$name: $runs simulations")
+            for _ in 0..runs { variants.push(noisy(seed + variants.len(), .Some(name.replace(".csv", "")))) }
+        }
+    } else { for _ in 0..count { variants.push(noisy(seed + variants.len(), .None)) } }
+    let batch = std.time.format_civil(now(), "%Y-%m-%d_%H-%M-%S")
+    let plans: Vec<fpl.Plan> = []
+    for r in solve_all(settings, variants, .Some(batch.clone()), parallel)? { if r is .Some(run) { for p in run.plans { plans.push(p.clone()) } } }
+    if plans.is_empty() { fail Stop { reason: "no simulation found a plan" } }
+    print_moves(plans, plans[0].weeks[0].gw, .Some(15))?
+    std.sys.Stdio.eprintln("These are saved. See them again with: sensitivity --batch $batch")
+}
+
+/// Writes the projection files that `binary_fixture_settings` describes.
+priv fn make_fixture_files(s: fpl.Settings) needs { std.sys.Host } fails { Stop } {
+    let game = league()?
+    let source = s.datasource.clone() ?? ""
+    for file in s.binary_fixture_settings.keys_view() {
+        let .Some(clubs) = s.binary_fixture_settings.get_view(file) else { continue }
+        if !is_plain_name(file) { fail Stop { reason: "$file is not the name of a file" } }
+        let changes: Map<str, Vec<(u32, Option<u32>)>> = Map.new()
+        for club in clubs.keys_view() {
+            let list: Vec<(u32, Option<u32>)> = []
+            let .Some(moves) = clubs.get_view(club) else { continue }
+            for from in moves.keys_view() {
+                let gw = std.num.parse_u64(from) catch { _ => fail Stop { reason: "binary_fixture_settings: $from is not a gameweek" } }
+                let to = moves.get_cloned(from) ?? .Null
+                list.push((gw.to_u32(), gameweek_of(to)))
+            }
+            changes.insert(club.clone(), move list)
+        }
+        let data = load_projections(source, game)?
+        data.move_fixtures(changes)
+        save("$DATA/${file.replace(".csv", "")}.csv", data.to_csv())?
+        std.sys.Stdio.eprintln("Wrote data/$file")
+    }
+}
+
+/// A gameweek given as a number or as text. None for a match that is not played.
+priv fn gameweek_of(v: std.json.Value) -> Option<u32> {
+    if v.as_u64() is .Some(n) { return if n == 0 { .None } else { .Some(n.to_u32()) } }
+    let .Some(text) = v.as_str() else { return .None }
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    .Some(n.to_u32())
+}
+
+/// Gameweeks to try a chip in. None stands for not playing it.
+pub struct Tries {
+    pub key: str
+    pub weeks: Vec<Option<u32>>
+}
+
+/// Solves for every combination of the gameweeks in `tries`, and ranks them.
+pub fn compare_chips(settings: str, tries: Vec<Tries>, parallel: Option<u64>) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let combinations: Vec<Vec<(str, u32)>> = [[]]
+    for t in tries {
+        let longer: Vec<Vec<(str, u32)>> = []
+        for c in combinations {
+            for w in t.weeks {
+                let next = c.clone()
+                if w is .Some(gw) {
+                    // One chip a gameweek.
+                    if c.find_index({ x => x.1 == gw }) is .Some(_) { continue }
+                    next.push((t.key.clone(), gw))
+                }
+                longer.push(move next)
+            }
+        }
+        combinations = move longer
+    }
+    if combinations.len() > 500 { fail Stop { reason: "${combinations.len()} combinations are too many: try fewer gameweeks" } }
+    let variants: Vec<str> = []
+    for c in combinations {
+        let o = std.json.object()
+        for t in tries { o.push("use_${t.key}", std.json.Value.parse("[${std.text.join(["${x.1}" for x in c if x.0 == t.key], ",")}]") ?? .Null) }
+        variants.push(o.finish().encode())
+    }
+    let plans: Vec<fpl.Plan> = []
+    for r in solve_all(settings, variants, .None, parallel)? { if r is .Some(run) { for p in run.plans { plans.push(p.clone()) } } }
+    if plans.is_empty() { fail Stop { reason: "no combination has a plan" } }
+    plans.sort_by { a, b => b.score.cmp(a.score) }
+    let rows: Vec<Vec<str>> = [["chip", "sell", "buy", "score"]]
+    for p in plans { rows.push([p.chips(), p.sells(), p.buys(), std.text.fmt_f64_fixed(p.score, 2)]) }
+    print("\n${fpl.table(rows)}\n")?
+    save("chip_solve.csv", std.text.join([fpl.csv_line(r) for r in rows], ""))?
+}
+
+/// The saved plans, of one simulation or of all.
+pub fn saved_plans(batch: Option<str>) -> Vec<fpl.Plan> needs { std.sys.Fs } {
+    let out: Vec<fpl.Plan> = []
+    for r in saved_runs() {
+        if batch is .Some(_) && r.batch != batch { continue }
+        for p in r.plans { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn print_moves(plans: Vec<fpl.Plan>, gw: u32, top: Option<u64>) needs { std.sys.Stdio } fails { Stop } {
+    let m = fpl.moves_in_week(plans, gw)
+    let columns: Vec<str> = if m.buys.is_empty() { [] } else { ["${i + 1}" for i in 0..m.buys[0].split.len()] }
+    print("\nGameweek $gw in ${m.plans} plans\n")?
+    print("\n${fpl.tally_table("Buy", m.buys, columns, top)}")?
+    print("\n${fpl.tally_table("Sell", m.sells, columns, top)}")?
+    print("\n${fpl.tally_table("Move", m.moves, columns, top)}\n")?
+}
+
+pub fn print_all_moves(plans: Vec<fpl.Plan>, top: Option<u64>) needs { std.sys.Stdio } fails { Stop } {
+    let columns = ["GW$w" for w in fpl.weeks_of(plans)]
+    print("\n${plans.len()} plans\n")?
+    for sold in [false, true] {
+        let list = fpl.moves_by_player(plans, sold)
+        let rows: Vec<Vec<str>> = []
+        let header: Vec<str> = [if sold { "Sell" } else { "Buy" }]
+        for c in columns { header.push(c.clone()) }
+        header.push("Total")
+        rows.push(move header)
+        for i in 0..std.num.min(top ?? list.len(), list.len()) {
+            let row: Vec<str> = [list[i].name.clone()]
+            for n in list[i].split { row.push(if n == 0 { "" } else { fpl.percent(n.to_f64() / plans.len().to_f64()) }) }
+            row.push(fpl.percent(list[i].share))
+            rows.push(move row)
+        }
+        print("\n${fpl.table(rows)}")?
+    }
+}
+
+pub fn print_squads(plans: Vec<fpl.Plan>, gw: u32) needs { std.sys.Stdio } fails { Stop } {
+    print("\nGameweek $gw in ${plans.len()} plans\n")?
+    let list = fpl.squads_in_week(plans, gw)
+    for position in fpl.POSITIONS {
+        let rows: Vec<Vec<str>> = [[position.code(), "PSB", "Lineup", "#PSB", "#Lineup"]]
+        for x in list {
+            let share = x.squads.to_f64() / plans.len().to_f64()
+            if x.position != position || share < 0.05 { continue }
+            rows.push([x.name.clone(), fpl.percent(share), fpl.percent(x.lineups.to_f64() / plans.len().to_f64()), "${x.squads}", "${x.lineups}"])
+        }
+        print("\n${fpl.table(rows)}")?
+    }
+}

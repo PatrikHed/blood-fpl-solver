@@ -1,112 +1,94 @@
-# FPL Optimization Tools
+<img src="assets/icon.svg" width="64" height="64" alt="">
 
-This repository provides a set of tools for solving deterministic **Fantasy Premier League (FPL)** optimization problems.
-The Python code uses **`pandas`** for data management, and **HiGHS** via **`highspy`** to build and solve the optimization model.
+# Blood-fpl-solver
 
-It allows users to:
+A Fantasy Premier League planner. You give it expected points for every player and it finds the best transfers, line-ups, captains and chips for the coming gameweeks, with a web interface or from the command line.
 
-- Automatically select the best FPL squad based on the given projection data and solver settings.
-- Customize squad constraints, formation rules, transfer strategies, and more.
-- Modify data sources and parameters to suit personal models or preferences.
+This is a fork of [open-fpl-solver](https://github.com/solioanalytics/open-fpl-solver), rewritten from Python in [Blood](https://github.com/anomalyco/blood). [LinSolve](https://github.com/PatrikHed/linsolve) solves the model instead of HiGHS. The settings keep their names, meanings and defaults.
 
-## 🔧 Installation
+## Getting started
 
-### 1. Install `uv`
+You need Blood 0.0.23. The workspace pins that version, and Blood downloads it if you have another one. You also need `curl`, which macOS and most Linux systems have.
 
-`uv` handles **both Python installation and dependency management**, so you **do not need to install Python separately**.
-
-**Windows (PowerShell)**
-
-Open PowerShell and run:
-
-```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```sh
+git clone --recurse-submodules https://github.com/PatrikHed/blood-fpl-solver.git
+cd blood-fpl-solver
+blood run --release fpl_solver.main -- serve
 ```
 
-**macOS / Linux**
+Then open http://localhost:8080.
 
-```bash
-wget -qO- https://astral.sh/uv/install.sh | sh
+1. **Projections.** Drop in a CSV file with expected points and minutes. The page shows what it read before it saves anything. It takes files from Solio, FPL Review and Mikkel.
+2. **Team.** Give your team ID, or paste your team's data if you have already made transfers this gameweek.
+3. **Settings.** Change what you like. Each setting is saved as you change it.
+4. **Solve.** The plan appears with one column per gameweek.
+
+The Simulations page solves many times with noise on the projections and counts which moves keep coming back.
+
+The server only listens on your own computer. It has no login, so don't put it on a network.
+
+## Command line
+
+```sh
+blood build --release apps/fpl -o fpl-solver
+
+./fpl-solver solve --team_id 1234 --horizon 5 --use_wc 20
+./fpl-solver simulate --count 100
+./fpl-solver sensitivity --all_gws yes
+./fpl-solver compare --bb none,24,25 --fh none,29
+./fpl-solver import --file ~/Downloads/projections.csv --name solio
+./fpl-solver settings
 ```
 
-Restart your terminal after installation, then verify:
+Run it from this folder, since it reads and writes `data/`. `help` explains every command. The command line and the web interface share `data/user_settings.json`, projections and results.
 
-```bash
-uv --version
+[data/README.md](data/README.md) explains the settings.
+
+## How it compares with the Python version
+
+I ran both on the same 52 problems, which cover every chip, the transfer and line-up rules, preseason and all ways to ask for several solutions. The scores were equal in all of them.
+
+LinSolve gets a different formulation of the same problem, where free transfers are a path from one gameweek to the next. That matters more than the solver. Two examples, each run alone on the same Mac:
+
+| Problem | Python and HiGHS | Blood and LinSolve |
+|---|---|---|
+| 8 gameweeks, no chips | 28 s | 1.1 s |
+| 5 gameweeks, one each of Wildcard, Bench Boost and Triple Captain to place | 28 s | 2.5 s |
+
+It is still slow when it may place all four chips itself. Five gameweeks took 22 seconds, and eight were 2.9% from proved optimal after 45. `secs` and `gap` decide when to stop.
+
+Some things differ:
+
+- Settings that contradict each other, such as the same player locked and banned, give an error that says so.
+- A club may have more than three players in your squad only until you make a transfer, as in the game.
+- Noise in simulations follows the same formula, but a seed gives other numbers than in Python.
+- The timeline of a plan is an SVG file.
+- `solver` and seven other settings of the Python version do nothing. [The list](data/README.md#settings-that-do-nothing-here) is in the settings guide.
+- `run_parallel.py` became `compare`, and the scripts that asked questions now take arguments.
+
+## The code
+
+| | |
+|---|---|
+| `pkg/fpl` | Settings, projections, the model and its answers. It cannot read files or use the network. |
+| `apps/fpl` | The command line, the FPL API and the web server |
+| `apps/fpl/web` | The web page. Plain HTML, CSS and JavaScript without a build step |
+| `vendor/linsolve` | LinSolve, as a Git submodule |
+
+```sh
+blood check
+blood test pkg/fpl/
+blood test apps/fpl/
 ```
 
----
+The model's tests try every possible transfer in a small game and compare the best with what the solver says.
 
-### 2. Install Git
+The program fetches FPL's data with `curl` because Blood's own client only speaks TLS 1.3 and FPL's servers only 1.2. Answers stay in `.cache/` for five minutes.
 
-**Windows**
+## Licence
 
-Download from [git-scm.com](https://git-scm.com/download/win) and accept all default installation options.
+[Apache 2.0, with a commercial licence for commercial use](LICENSE), as for open-fpl-solver. Its authors ask you to contact them at info@fploptimized.com before you use it commercially.
 
-**macOS**
+This fork replaces all of its code. The settings guide, the guides in `data/` and the model's rules come from the original by Sertalp B. Cay, Chris Musson and its contributors.
 
-Git is usually pre-installed. If not, run:
-
-```bash
-brew install git
-```
-
-### 3. Clone the Repository
-
-Open a terminal (search for *Command Prompt* in Windows) and run:
-
-```bash
-cd Documents
-git clone https://github.com/solioanalytics/open-fpl-solver.git
-cd open-fpl-solver
-```
-
-### 4. Install Dependencies (and Python)
-```bash
-uv sync
-```
-
-## 🚀 Running the Optimizer
-
-### 1. Add Projection Data
-
-Place your projections file (e.g., `solio.csv`) in the `data/` folder.
-
-### 2. Configure Data Source
-
-If you are not using the default data source, update the `datasource` field in `data/user_settings.json` to match your CSV file name.
-
-Example: if you are using a file named `projections.csv`, the settings file should contain:
-
-```json
-"datasource": "projections"
-```
-
-### 3. Edit Settings
-
-Edit any desired settings in `comprehensive_settings.json` or `user_settings.json`.
-
-- The majority of useful settings for most people will be in `user_settings.json`.
-- `comprehensive_settings.json` provides a wider range of options that will be used as defaults unless altered in `user_settings.json`.
-
-Details of what each setting does can be found in the `.md` file in the `/data/` folder.
-
-### 4. Run the Solver
-
-```bash
-cd run
-uv run python solve.py
-```
-
-## 🎥 Videos
-
-There is a YouTube playlist [here](https://www.youtube.com/playlist?list=PLrIyJJU8_viOags1yudB_wyafRuTNs1Ed) by Sertalp, showing the early stages of this tool, explaining how it was built, and discussing ideas around optimization with a focus on FPL.
-
-## 🌍 Browser-based optimization
-
-There is also a browser-based version of the optimizer that doesn't require the download or installation of anything to your device, and works on mobile. It is hosted in a google colab notebook that can be found [here](https://colab.research.google.com/drive/1fwYcG28zpIOJf7R8yx31bDL_kJG1JRLu). Simply follow the instructions on that page to run the optimizer.
-
-## 🛠️ Issues
-
-If you have issues, feel free to open an issue on GitHub and I will get back to you as soon as possible.
-Alternatively, you can email me at **chris.musson@hotmail.com**.
+Created in [T3 Code](https://t3.codes).

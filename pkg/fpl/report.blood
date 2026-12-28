@@ -1,0 +1,196 @@
+/// Plans as text for the terminal and as CSV.
+namespace fpl
+
+/// The solutions of one solve, as saved in `data/results`.
+@derive(std.Json) pub struct Run {
+    pub id: str
+    /// Local time, `2026-12-28 18:00:00`.
+    pub created: str
+    pub source: str
+    /// The simulation it belongs to.
+    pub batch: Option<str> = .None
+    pub plans: Vec<Plan>
+}
+
+/// `rows` in columns as wide as they need to be. Numbers go to the right.
+pub fn table(rows: Vec<Vec<str>>) -> str {
+    if rows.is_empty() { return "" }
+    let width: Vec<u64> = [0 for _ in rows[0]]
+    let numeric: Vec<bool> = [rows.len() > 1 for _ in rows[0]]
+    for r in 0..rows.len() {
+        for c in 0..width.len() {
+            width[c] = std.num.max(width[c], rows[r][c].char_count())
+            if r > 0 && !is_number(rows[r][c]) { numeric[c] = false }
+        }
+    }
+    let out = ""
+    for row in rows {
+        let line = ""
+        for c in 0..width.len() {
+            let pad = " ".repeat(width[c] - row[c].char_count())
+            if c > 0 { line.push("  ") }
+            if numeric[c] { line.push(pad) }
+            line.push(row[c])
+            if !numeric[c] { line.push(pad) }
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn is_number(text: str) -> bool {
+    if text == "" { return true }
+    let x = std.num.parse_f64(text.replace("%", "")) catch { _ => return false }
+    !x.is_nan()
+}
+
+priv fn Pick.described(p: Pick) -> str {
+    let mark = if p.captain { ", C" } else if p.vice { ", V" } else { "" }
+    "${p.name} (${decimals(p.points, 2)}$mark)"
+}
+
+/// Everything about the plan, gameweek by gameweek.
+pub fn Plan.summary(p: Plan) -> str {
+    let out = ""
+    for w in p.weeks {
+        if out != "" { out.push("\n\n") }
+        out.push("** GW ${w.gw}:\n")
+        if w.chip is .Some(c) { out.push("CHIP $c\n") }
+        out.push("ITB=${std.text.fmt_f64_fixed(w.bank_before, 1)}->${std.text.fmt_f64_fixed(w.bank, 1)}, FT=${w.free}, PT=${w.paid}, NT=${w.made}\n")
+        for m in w.buys { out.push("Buy ${m.id} - ${m.name}\n") }
+        for m in w.sells { out.push("Sell ${m.id} - ${m.name}\n") }
+        out.push("\nLineup:\n")
+        for position in POSITIONS {
+            out.push("\t${std.text.join([x.described() for x in w.lineup if x.position == position], ", ")}\n")
+        }
+        out.push("Bench:\n\t${std.text.join([x.described() for x in w.bench], ", ")}\n")
+        out.push("Lineup xPts: ${std.text.fmt_f64_fixed(w.points, 2)}\n")
+    }
+    out
+}
+
+/// One line for each gameweek with who goes and who comes.
+pub fn Plan.overview(p: Plan) -> str {
+    let out = "Solution ${p.number + 1}\n"
+    for w in p.weeks {
+        out.push("\tGW${w.gw}: ")
+        if w.chip is .Some(c) { out.push("($c) ") }
+        if !w.buys.is_empty() {
+            out.push("${std.text.join([m.name.clone() for m in w.sells], ", ")} -> ${std.text.join([m.name.clone() for m in w.buys], ", ")}")
+        } else if w.chip != .Some("FH") { out.push("Roll") }
+        out.push("\n")
+    }
+    out
+}
+
+/// The solutions side by side, the best first.
+pub fn results(plans: Vec<Plan>, hide: bool) -> str {
+    let order = [i for i in 0..plans.len()]
+    order.sort_by { a, b => plans[b].score.cmp(plans[a].score) }
+    let rows: Vec<Vec<str>> = [["iter", "sell", "buy", "chip", "score"]]
+    for i in order {
+        let p: view Plan = plans[i]
+        rows.push([
+            "${p.number}",
+            if hide { "-" } else { p.sells() },
+            if hide { "-" } else { p.buys() },
+            p.chips(),
+            std.text.fmt_f64_fixed(p.score, 2),
+        ])
+    }
+    table(rows)
+}
+
+/// What the solutions are worth with other decay values.
+pub fn decay_metrics(plans: Vec<Plan>, bases: Vec<f64>) -> str {
+    let header: Vec<str> = ["iter"]
+    for b in bases { header.push(decimals(b, 4)) }
+    let rows: Vec<Vec<str>> = [move header]
+    for p in plans {
+        let row: Vec<str> = ["${p.number}"]
+        for b in bases { row.push(std.text.fmt_f64_fixed(p.worth_at(b), 2)) }
+        rows.push(move row)
+    }
+    table(rows)
+}
+
+/// A line of CSV.
+pub fn csv_line(cells: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..cells.len() {
+        if i > 0 { out.push_byte(',') }
+        csv.write_field(mut out, cells[i], csv.Options {})
+    }
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn yes(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn csv_pick(p: Plan, w: WeekPlan, x: Pick, squad: bool, lineup: bool, bench: i64) -> str {
+    let bought = 0.0
+    for m in w.buys { if m.id == x.id { bought = m.price } }
+    let tripled = x.captain && w.chip == .Some("TC")
+    // Triple Captain belongs to a player, the other chips to the whole gameweek.
+    let chip = if w.chip == .Some("TC") && !tripled { "" } else { w.chip.clone() ?? "" }
+    let times: f64 = if !lineup { 0.0 } else if tripled { 3.0 } else if x.captain { 2.0 } else { 1.0 }
+    csv_line([
+        "${x.id}", "${w.gw}", x.name.clone(), x.position.code(), "${x.position.rank() + 1}", x.club.clone(), decimals(bought, 1), "0",
+        decimals(x.points, 2), decimals(x.minutes, 2), yes(squad), yes(lineup), "$bench", yes(x.captain), yes(x.vice), yes(bought > 0.0), "0",
+        decimals(times, 0), decimals(times * x.points, 4), chip, "${p.number}", "${w.free}", "${w.made}",
+    ])
+}
+
+/// Every player of every gameweek, in the columns of open-fpl-solver.
+pub fn Plan.to_csv(p: Plan) -> str {
+    let out = csv_line([
+        "id", "week", "name", "pos", "type", "team", "buy_price", "sell_price", "xP", "xMin", "squad", "lineup", "bench", "captain",
+        "vicecaptain", "transfer_in", "transfer_out", "multiplier", "xp_cont", "chip", "iter", "ft", "transfer_count",
+    ])
+    for w in p.weeks {
+        for x in w.lineup { out.push(csv_pick(p, w, x, true, true, -1)) }
+        let place = if w.bench.len() == 4 { 0 } else { 1 }
+        for i in 0..w.bench.len() { out.push(csv_pick(p, w, w.bench[i], true, false, i.to_i64() + place)) }
+        for x in w.resting { out.push(csv_pick(p, w, x, false, false, -1)) }
+        for m in w.sells {
+            out.push(csv_line([
+                "${m.id}", "${w.gw}", m.name.clone(), m.position.code(), "${m.position.rank() + 1}", m.club.clone(), "0", decimals(m.price, 1),
+                decimals(m.points, 2), decimals(m.minutes, 2), "0", "0", "-1", "0", "0", "0", "1",
+                "0", "0", if w.chip == .Some("TC") { "" } else { w.chip.clone() ?? "" }, "${p.number}", "${w.free}", "${w.made}",
+            ]))
+        }
+    }
+    out
+}
+
+/// The header of the file that collects solutions.
+pub fn collection_header(summaries: bool) -> str {
+    let cells: Vec<str> = ["run_id", "iter", "user_id", "datasource", "wc", "bb", "fh", "tc"]
+    for i in 1..16 { cells.push("p$i") }
+    for c in ["cap", "vcap", "sell", "buy", "score", "datetime"] { cells.push(c.clone()) }
+    if summaries { cells.push("summary") }
+    csv_line(cells)
+}
+
+priv fn shown(name: str, id: u32, by_name: bool) -> str { if by_name { name.clone() } else { "$id" } }
+
+/// The plan as a line of the file that collects solutions.
+pub fn Plan.collection_line(p: Plan, run: Run, s: Settings) -> str {
+    let by_name = s.solutions_file_player_type == "name"
+    let w: view WeekPlan = p.weeks[0]
+    let cells: Vec<str> = [run.id.clone(), "${p.number}", if s.team_id is .Some(id) { "$id" } else { "" }, run.source.clone()]
+    for c in [Chip.WC, Chip.BB, Chip.FH, Chip.TC] { cells.push(std.text.join(["$gw" for gw in s.used(c)], ",")) }
+    let squad: Vec<str> = [shown(x.name, x.id, by_name) for x in w.lineup]
+    for x in w.bench { squad.push(shown(x.name, x.id, by_name)) }
+    while squad.len() < 15 { squad.push("") }
+    for x in squad { cells.push(x.clone()) }
+    for x in w.lineup { if x.captain { cells.push(shown(x.name, x.id, by_name)) } }
+    for x in w.lineup { if x.vice { cells.push(shown(x.name, x.id, by_name)) } }
+    cells.push(std.text.join([shown(m.name, m.id, by_name) for m in w.sells], ","))
+    cells.push(std.text.join([shown(m.name, m.id, by_name) for m in w.buys], ","))
+    cells.push(decimals(p.score, 3))
+    cells.push(run.created.clone())
+    if s.save_squads { cells.push(p.summary()) }
+    csv_line(cells)
+}

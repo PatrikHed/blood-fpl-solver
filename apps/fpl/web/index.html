@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>FPL solver</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="top">
+<header>
+  <a class="brand" href="#plan"><img src="/icon.svg" alt="" width="28" height="28">FPL solver</a>
+  <nav aria-label="Pages">
+    <a href="#plan">Plan</a>
+    <a href="#projections">Projections</a>
+    <a href="#team">Team</a>
+    <a href="#settings">Settings</a>
+    <a href="#simulations">Simulations</a>
+  </nav>
+  <div class="run">
+    <span id="job" role="status"></span>
+    <button id="stop" hidden>Stop</button>
+    <button id="solve" class="primary">Solve</button>
+  </div>
+</header>
+<div id="message" role="alert" hidden></div>
+</div>
+<main id="page"></main>
+<noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

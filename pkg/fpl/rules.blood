@@ -1,0 +1,197 @@
+/// What the user asks for on top of the rules of the game.
+namespace fpl
+
+/// Limits what is bought in week `w` to `most` in all.
+priv fn Planner.limit_bought(mut b: Planner, w: u64, most: f64) {
+    let e = b.bought(w)
+    b.row("bought", e.le(most))
+}
+
+/// No transfers in week `w`, unless on a wildcard.
+priv fn Planner.quiet(mut b: Planner, w: u64) {
+    let e = b.bought(w)
+    b.push_chip(mut e, w, .WC, -15.0)
+    b.row("quiet", e.le(0.0))
+}
+
+/// `x` at most, or at least, whether the Free Hit is played.
+priv fn Planner.squad_unless_free_hit(mut b: Planner, w: u64, p: u64, wanted: bool) {
+    let e = linsolve.expr(b.weeks[w].squad[p])
+    b.push_chip(mut e, w, .FH, if wanted { 1.0 } else { -1.0 })
+    b.row("squad_rule", if wanted { e.ge(1.0) } else { e.le(0.0) })
+}
+
+/// Has player `p` in the Free Hit squad if there is one, or keeps them out.
+priv fn Planner.guest_rule(mut b: Planner, w: u64, p: u64, wanted: bool) {
+    let .Some(fh) = b.chip(w, .FH) else { return }
+    let x = b.weeks[w].guest[p]
+    if wanted { b.row("guest_rule", x.ge_expr(fh)) } else { b.row("guest_rule", x.le(0.0)) }
+}
+
+fn Planner.add_player_rules(mut b: Planner, pool: Pool, s: Settings) fails { BadSettings } {
+    let next = pool.weeks[0]
+    for w in 0..pool.weeks.len() {
+        for id in s.banned { if pool.index_of(id) is .Some(p) { b.squad_unless_free_hit(w, p, false) } }
+        for id in s.locked { if pool.index_of(id) is .Some(p) { b.squad_unless_free_hit(w, p, true) } }
+        for id in s.banned_fh { if pool.index_of(id) is .Some(p) { b.guest_rule(w, p, false) } }
+        for id in s.locked_fh { if pool.index_of(id) is .Some(p) { b.guest_rule(w, p, true) } }
+    }
+    for x in player_weeks("banned_next_gw", s.banned_next_gw, next)? {
+        let .Some(p) = pool.index_of(x.0) else { continue }
+        b.squad_unless_free_hit((x.1 - next).to_u64(), p, false)
+        b.guest_rule((x.1 - next).to_u64(), p, false)
+    }
+    for x in player_weeks("locked_next_gw", s.locked_next_gw, next)? {
+        let .Some(p) = pool.index_of(x.0) else { continue }
+        b.squad_unless_free_hit((x.1 - next).to_u64(), p, true)
+        b.guest_rule((x.1 - next).to_u64(), p, true)
+    }
+    let .Some(prices) = s.pick_prices else { return }
+    for position in POSITIONS {
+        let points = price_points(prices.at(position))?
+        for i in 0..points.len() {
+            let x = points[i]
+            if points.find_index({ y => y == x }) != .Some(i) { continue }
+            let wanted = [y for y in points if y == x].len().to_f64()
+            for w in 0..pool.weeks.len() {
+                let near = sum_where(pool, b.weeks[w].squad, { p => p.position == position && (p.buy.to_f64() - x).abs() < 2.0 + 1e-6 })
+                b.row("price", near.ge(wanted))
+            }
+        }
+    }
+}
+
+fn Planner.add_transfer_rules(mut b: Planner, pool: Pool, s: Settings) {
+    let n = pool.weeks.len()
+    let last_quiet = (s.no_transfer_last_gws ?? 0).to_u64()
+    let later = linsolve.Expr.new()
+    let hits = linsolve.Expr.new()
+    for w in 0..n {
+        let gw = pool.weeks[w]
+        if s.no_trs_except_wc || (last_quiet < n && w >= n - last_quiet) { b.quiet(w) }
+        if s.no_transfer_gws.contains(gw) { b.limit_bought(w, 0.0) }
+        if w > 0 && !s.use_wc.contains(gw) { later.add(b.bought(w)) }
+        if b.weeks[w].paid is .Some(x) { hits.add_term(x, 1.0) }
+        if w > 0 && !s.no_transfer_by_position.is_empty() {
+            let still = sum_where(pool, b.weeks[w].buy, { p => s.no_transfer_by_position.contains(p.position.letter()) })
+            b.push_chip(mut still, w, .WC, -15.0)
+            b.row("still", still.le(0.0))
+        }
+        if s.max_defenders_per_team < 3 {
+            let most = s.max_defenders_per_team.to_f64()
+            let squad = b.weeks[w].squad.clone()
+            b.limit_clubs(pool, squad, most, .None, { p => p.position.defends() })
+            if b.chip(w, .FH) is .Some(fh) {
+                let guest = b.weeks[w].guest.clone()
+                b.limit_clubs(pool, guest, most, .Some(fh), { p => p.position.defends() })
+            }
+        }
+        if s.transfer_itb_buffer is .Some(buffer) && buffer > 0.0 {
+            let moving = b.model.binary("moving_$gw")
+            let e = linsolve.Expr.new()
+            for p in 0..pool.players.len() { b.push_sale(mut e, w, p, 1.0) }
+            b.row("moving", e.le_expr(moving.times(15.0)))
+            b.row("buffer", b.weeks[w].bank.ge_expr(moving.times(buffer)))
+        }
+    }
+    if s.num_transfers is .Some(k) { b.row("transfers_now", b.bought(0).equals(k.to_f64())) }
+    if s.hit_limit is .Some(k) && !hits.terms.is_empty() { b.row("hit_limit", hits.le(k.to_f64())) }
+    let most_later: Option<u32> = if s.no_future_transfer { .Some(0) } else { s.future_transfer_limit }
+    if most_later is .Some(k) && !later.terms.is_empty() { b.row("transfers_later", later.le(k.to_f64())) }
+
+    let next = pool.weeks[0]
+    for t in s.booked_transfers {
+        let .Some(gw) = t.gw else { continue }
+        let w = (gw - next).to_u64()
+        if t.transfer_in is .Some(id) && pool.index_of(id) is .Some(p) { b.row("booked_in", b.weeks[w].buy[p].equals(1.0)) }
+        if t.transfer_out is .Some(id) && pool.index_of(id) is .Some(p) {
+            let e = linsolve.Expr.new()
+            b.push_sale(mut e, w, p, 1.0)
+            b.row("booked_out", e.equals(1.0))
+        }
+    }
+    if !s.only_booked_transfers { return }
+    let now = [t for t in s.booked_transfers if t.gw == .Some(next)]
+    for p in 0..pool.players.len() {
+        let id = pool.players[p].id
+        if now.find_index({ t => t.transfer_in == .Some(id) }) is .None { b.row("not_booked", b.weeks[0].buy[p].le(0.0)) }
+        if now.find_index({ t => t.transfer_out == .Some(id) }) is .None {
+            let e = linsolve.Expr.new()
+            b.push_sale(mut e, 0, p, 1.0)
+            b.row("not_booked", e.le(0.0))
+        }
+    }
+}
+
+fn Planner.add_lineup_rules(mut b: Planner, pool: Pool, s: Settings) fails { BadSettings } {
+    let policy = s.meetings()?
+    if policy != .Allow {
+        let seen: Vec<Meeting> = []
+        for m in pool.meetings {
+            if seen.contains(m) { continue }
+            seen.push(m)
+            if s.opposing_play_group == "all" {
+                b.add_meeting(pool, s, m, policy, { _ => true }, { _ => true })
+            } else {
+                b.add_meeting(pool, s, m, policy, { p => p.position.defends() }, { p => !p.position.defends() })
+                b.add_meeting(pool, s, m, policy, { p => !p.position.defends() }, { p => p.position.defends() })
+            }
+        }
+    }
+    let clubs: Set<u32> = Set.new()
+    for p in pool.players { let _ = clubs.insert(p.club) }
+    if s.double_defense_pick {
+        for w in 0..pool.weeks.len() {
+            for club in clubs.items_view() {
+                let e = sum_where(pool, b.weeks[w].start, { p => p.club == club && p.position.defends() })
+                if e.terms.is_empty() { continue }
+                let two = b.model.binary("double_${pool.weeks[w]}_$club")
+                b.row("double_least", e.clone().ge_expr(two.times(2.0)))
+                b.row("double_most", e.le_expr(two.times(3.0)))
+            }
+        }
+    }
+    let .Some(gw) = s.no_gk_rotation_after else { return }
+    let .Some(from) = pool.weeks.find_index { w => w == gw } else { return }
+    for w in from + 1..pool.weeks.len() {
+        for p in 0..pool.players.len() {
+            if pool.players[p].position != .G { continue }
+            let e = linsolve.Expr.new()
+            e.add_term(b.weeks[w].start[p], 1.0)
+            e.add_term(b.weeks[from].start[p], -1.0)
+            b.push_chip(mut e, w, .FH, 1.0)
+            b.row("same_keeper", e.ge(0.0))
+        }
+    }
+}
+
+/// Keeps `left` of the home club and `right` of the away club from starting together, or takes
+/// points off for every pair that does.
+priv fn Planner.add_meeting(mut b: Planner, pool: Pool, s: Settings, m: Meeting, policy: Meetings, left: Player -> bool, right: Player -> bool) {
+    let x: Vec<u64> = []
+    let y: Vec<u64> = []
+    for i in 0..pool.players.len() {
+        let p: view Player = pool.players[i]
+        if policy == .Penalise && p.minutes[m.week] <= 0.0 { continue }
+        if p.club == m.home && left(p) { x.push(i) }
+        if p.club == m.away && right(p) { y.push(i) }
+    }
+    if x.is_empty() || y.is_empty() { return }
+    let start = b.weeks[m.week].start.clone()
+    let gw = pool.weeks[m.week]
+    if policy == .Forbid {
+        let home = b.model.var("side_${gw}_${m.home}_${m.away}", upper: 1.0)
+        for i in x { b.row("side", start[i].le_expr(home)) }
+        for j in y { b.row("side", start[j].plus(home).le(1.0)) }
+        return
+    }
+    // Upstream counts a pair from both sides.
+    let cost = 2.0 * s.opposing_play_penalty * s.discount(m.week)
+    for i in x {
+        for j in y {
+            let both = b.model.var("both_${gw}_${pool.players[i].id}_${pool.players[j].id}", upper: 1.0)
+            b.row("both", start[i].plus(start[j]).minus(both).le(1.0))
+            b.goal.add_term(both, -cost)
+        }
+    }
+}

@@ -1,0 +1,469 @@
+/// The plan as a mixed-integer program for LinSolve.
+///
+/// The usual formulation counts free transfers with big-M rows, and its relaxation says little.
+/// Here they are a path: every gameweek has one arc for "`from` free transfers, `used` of them
+/// spent", and what one gameweek leaves behind is what the next one starts with. Captains and the
+/// order of the bench can stay continuous, as they are assignments once the line-up is whole.
+namespace fpl
+
+priv const SQUAD: f64 = 15.0
+priv const LINEUP: f64 = 11.0
+priv const PER_CLUB: f64 = 3.0
+priv const MOST_FREE: u32 = 5
+
+@derive(Copy) struct Arc {
+    x: linsolve.Var
+    from: u32
+    used: u32
+    to: u32
+    /// The chip that keeps the free transfers as they are.
+    chip: Option<Chip>
+}
+
+/// The variables of one gameweek, one of each kind for every player in the pool.
+struct WeekVars {
+    squad: Vec<linsolve.Var>
+    buy: Vec<linsolve.Var>
+    /// Sales at today's price, and the one sale of a holding at its selling price.
+    sell: Vec<linsolve.Var>
+    sell_first: Vec<Option<linsolve.Var>>
+    start: Vec<linsolve.Var>
+    captain: Vec<linsolve.Var>
+    vice: Vec<linsolve.Var>
+    /// First and second on the bench. The third is whoever else is active.
+    sub1: Vec<Option<linsolve.Var>>
+    sub2: Vec<Option<linsolve.Var>>
+    /// With a Free Hit: who joins for the week, and who plays if it is not played. Else empty.
+    guest: Vec<linsolve.Var>
+    regular: Vec<linsolve.Var>
+    /// With a Triple Captain, else empty.
+    triple: Vec<linsolve.Var>
+    /// By `Chip.rank`. None where the chip cannot be played.
+    chips: Vec<Option<linsolve.Var>>
+    arcs: Vec<Arc>
+    /// Transfers that cost points.
+    paid: Option<linsolve.Var>
+    bank: linsolve.Var
+}
+
+/// A model that finds one plan after the other.
+pub struct Planner {
+    model: linsolve.Model
+    weeks: Vec<WeekVars>
+    goal: linsolve.Expr
+    found: u32
+}
+
+pub fn Planner.var_count(p: Planner) -> u64 { p.model.var_count() }
+pub fn Planner.row_count(p: Planner) -> u64 { p.model.row_count() }
+
+/// The model in MPS form, for other solvers.
+pub fn Planner.to_mps(p: Planner) -> str { p.model.to_mps() }
+
+pub fn Planner.new(pool: Pool, s: Settings) -> Planner fails { Unsolvable, BadSettings } {
+    pool.check(s)?
+    let b = Planner { model: linsolve.Model.new("fpl"), weeks: [], goal: linsolve.Expr.new(), found: 0 }
+    b.add_variables(pool, s)
+    for w in 0..pool.weeks.len() {
+        b.add_squad(pool, w)
+        b.add_lineup(pool, w)
+        if b.chip(w, .FH) is .Some(fh) { b.add_free_hit(pool, w, fh) }
+        b.add_transfers(pool, s, w)
+        b.add_money(pool, s, w)
+        b.add_goal(pool, s, w)
+    }
+    b.add_chips(pool, s)
+    b.add_first_sales(pool)
+    b.add_player_rules(pool, s)?
+    b.add_transfer_rules(pool, s)
+    b.add_lineup_rules(pool, s)?
+    b.model.maximize(b.goal)
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Variables
+// ---------------------------------------------------------------------------
+
+priv fn Planner.add_variables(mut b: Planner, pool: Pool, s: Settings) {
+    let rules = [s.chip_rule(c, pool.weeks) for c in CHIPS]
+    for w in 0..pool.weeks.len() {
+        let gw = pool.weeks[w]
+        let chips: Vec<Option<linsolve.Var>> = []
+        for c in CHIPS {
+            let x: Option<linsolve.Var> = match rules[c.rank()].weeks[w] {
+                .No => .None
+                .Maybe => .Some(b.model.binary("${c.key()}_$gw"))
+                .Yes => .Some(b.model.integer("${c.key()}_$gw", lower: 1.0, upper: 1.0))
+            }
+            chips.push(x)
+        }
+        let v = WeekVars {
+            squad: [], buy: [], sell: [], sell_first: [], start: [], captain: [], vice: [], sub1: [], sub2: [],
+            guest: [], regular: [], triple: [], chips: move chips, arcs: [], paid: .None,
+            bank: b.model.var("bank_$gw"),
+        }
+        let free_hit = v.chips[1] is .Some(_)
+        let triple = v.chips[3] is .Some(_)
+        for p in pool.players {
+            let tag = "${p.id}_$gw"
+            // Nobody can be sold before being bought.
+            let sellable: f64 = if w > 0 || p.owned { 1.0 } else { 0.0 }
+            let two_prices = p.sell != p.buy
+            v.squad.push(b.model.binary("squad_$tag"))
+            v.buy.push(b.model.integer("buy_$tag", upper: if w == 0 && p.owned { 0.0 } else { 1.0 }))
+            v.sell.push(b.model.integer("sell_$tag", upper: if two_prices && w == 0 { 0.0 } else { sellable }))
+            v.sell_first.push(if two_prices { .Some(b.model.binary("sell_first_$tag")) } else { .None })
+            v.start.push(b.model.binary("start_$tag"))
+            v.captain.push(b.model.var("captain_$tag", upper: 1.0))
+            v.vice.push(b.model.var("vice_$tag", upper: 1.0))
+            let outfield = p.position != .G
+            v.sub1.push(if outfield { .Some(b.model.var("sub1_$tag", upper: 1.0)) } else { .None })
+            v.sub2.push(if outfield { .Some(b.model.var("sub2_$tag", upper: 1.0)) } else { .None })
+            if free_hit {
+                v.guest.push(b.model.binary("guest_$tag"))
+                v.regular.push(b.model.var("regular_$tag", upper: 1.0))
+            }
+            if triple { v.triple.push(b.model.var("triple_$tag", upper: 1.0)) }
+        }
+        b.add_arcs(mut v, pool, s, w)
+        let hits = std.num.min(s.weekly_hit_limit ?? 15, 15)
+        if hits > 0 { v.paid = .Some(b.model.var("paid_$gw", upper: hits.to_f64())) }
+        b.weeks.push(move v)
+    }
+}
+
+/// One arc for each way to spend free transfers.
+priv fn Planner.add_arcs(mut b: Planner, mut v: WeekVars, pool: Pool, s: Settings, w: u64) {
+    let gw = pool.weeks[w]
+    let least: u32 = 0
+    let most = MOST_FREE
+    for pair in s.force_ft_state_lb { if pair[0] == gw { least = std.num.max(least, pair[1]) } }
+    for pair in s.force_ft_state_ub { if pair[0] == gw { most = std.num.min(most, pair[1]) } }
+    for from in 0..MOST_FREE + 1 {
+        if from < least || from > most { continue }
+        if if w == 0 { from == pool.free } else { from > 0 } {
+            for used in 0..from + 1 {
+                let to = std.num.min(std.num.max(from - used, 0) + 1, MOST_FREE)
+                v.arcs.push(Arc { x: b.model.binary("free_${gw}_${from}_$used"), from, used, to, chip: .None })
+            }
+        }
+        for c in CHIPS {
+            if v.chips[c.rank()] is .None || (c != .WC && c != .FH) { continue }
+            let start = if c == .WC { pool.free_before } else { pool.free }
+            if if w == 0 { from != start } else { from == 0 } { continue }
+            v.arcs.push(Arc { x: b.model.binary("free_${gw}_${from}_${c.key()}"), from, used: 0, to: std.num.max(from, 1), chip: .Some(c) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pieces of rows
+// ---------------------------------------------------------------------------
+
+fn Planner.chip(b: Planner, w: u64, c: Chip) -> Option<linsolve.Var> { b.weeks[w].chips[c.rank()] }
+
+/// Adds `coef` times whether chip `c` is played.
+fn Planner.push_chip(b: Planner, mut e: linsolve.Expr, w: u64, c: Chip, coef: f64) {
+    if b.chip(w, c) is .Some(x) { e.add_term(x, coef) }
+}
+
+/// Adds `coef` times whether player `p` can play in week `w`, for the squad or for a Free Hit.
+fn Planner.push_active(b: Planner, mut e: linsolve.Expr, w: u64, p: u64, coef: f64) {
+    let v: view WeekVars = b.weeks[w]
+    if v.guest.is_empty() {
+        e.add_term(v.squad[p], coef)
+        return
+    }
+    e.add_term(v.regular[p], coef)
+    e.add_term(v.guest[p], coef)
+}
+
+/// Adds `coef` times whether player `p` is sold.
+fn Planner.push_sale(b: Planner, mut e: linsolve.Expr, w: u64, p: u64, coef: f64) {
+    e.add_term(b.weeks[w].sell[p], coef)
+    if b.weeks[w].sell_first[p] is .Some(x) { e.add_term(x, coef) }
+}
+
+/// Adds `coef` times the transfers that count, which those on a wildcard do not.
+fn Planner.push_count(b: Planner, mut e: linsolve.Expr, w: u64, coef: f64) {
+    for a in b.weeks[w].arcs { if a.used > 0 { e.add_term(a.x, coef * a.used.to_f64()) } }
+    if b.weeks[w].paid is .Some(x) { e.add_term(x, coef) }
+}
+
+/// The transfers in of week `w`.
+fn Planner.bought(b: Planner, w: u64) -> linsolve.Expr { linsolve.sum(b.weeks[w].buy) }
+
+/// `x[p]` summed over the players that `wanted` picks.
+fn sum_where(pool: Pool, x: Vec<linsolve.Var>, wanted: Player -> bool) -> linsolve.Expr {
+    let e = linsolve.Expr.new()
+    for p in 0..x.len() { if wanted(pool.players[p]) { e.add_term(x[p], 1.0) } }
+    e
+}
+
+fn Planner.row(mut b: Planner, name: str, c: linsolve.Constraint) { let _ = b.model.constrain(name, c) }
+
+/// Limits the players from each club among `x` to `most`, times a chip if there is one.
+fn Planner.limit_clubs(mut b: Planner, pool: Pool, x: Vec<linsolve.Var>, most: f64, chip: Option<linsolve.Var>, wanted: Player -> bool) {
+    let clubs: Set<u32> = Set.new()
+    for p in pool.players { let _ = clubs.insert(p.club) }
+    for club in clubs.items_view() {
+        let e = sum_where(pool, x, { p => p.club == club && wanted(p) })
+        if e.terms.len().to_f64() <= most && chip is .None { continue }
+        if chip is .Some(c) {
+            e.add_term(c, -most)
+            b.row("club", e.le(0.0))
+        } else {
+            b.row("club", e.le(most))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rules of the game
+// ---------------------------------------------------------------------------
+
+priv fn Planner.add_squad(mut b: Planner, pool: Pool, w: u64) {
+    for p in 0..pool.players.len() {
+        let v: view WeekVars = b.weeks[w]
+        let e = linsolve.Expr.new()
+        e.add_term(v.squad[p], 1.0)
+        e.add_term(v.buy[p], -1.0)
+        b.push_sale(mut e, w, p, 1.0)
+        let before: f64 = 0.0
+        if w > 0 { e.add_term(b.weeks[w - 1].squad[p], -1.0) } else if pool.players[p].owned { before = 1.0 }
+        let once = linsolve.Expr.new()
+        once.add_term(v.buy[p], 1.0)
+        b.push_sale(mut once, w, p, 1.0)
+        b.row("flow", e.equals(before))
+        b.row("once", once.le(1.0))
+    }
+    let squad = b.weeks[w].squad.clone()
+    for position in POSITIONS {
+        b.row("squad_size", sum_where(pool, squad, { p => p.position == position }).equals(position.quota().squad.to_f64()))
+    }
+    b.add_club_limit(pool, w)
+}
+
+/// Three from a club, but a squad that breaks this because of real transfers may stay as it is.
+priv fn Planner.add_club_limit(mut b: Planner, pool: Pool, w: u64) {
+    let squad = b.weeks[w].squad.clone()
+    let crowd: Map<u32, u32> = Map.new()
+    for p in pool.players { if p.owned { crowd.insert(p.club, (crowd.get(p.club) ?? 0) + 1) } }
+    let most = 0
+    for club in crowd.keys_view() { most = std.num.max(most, crowd.get(club) ?? 0) }
+    if most <= 3 {
+        b.limit_clubs(pool, squad, PER_CLUB, .None, { _ => true })
+        return
+    }
+    let idle = b.model.binary("idle_${pool.weeks[w]}")
+    let moves = linsolve.Expr.new()
+    for p in 0..squad.len() { b.push_sale(mut moves, w, p, 1.0) }
+    moves.add_term(idle, SQUAD)
+    b.row("idle", moves.le(SQUAD))
+    let clubs: Set<u32> = Set.new()
+    for p in pool.players { let _ = clubs.insert(p.club) }
+    for club in clubs.items_view() {
+        let e = sum_where(pool, squad, { p => p.club == club })
+        let extra = (crowd.get(club) ?? 0).to_f64() - PER_CLUB
+        if extra > 0.0 { e.add_term(idle, -extra) }
+        b.row("club", e.le(PER_CLUB))
+    }
+}
+
+priv fn Planner.add_lineup(mut b: Planner, pool: Pool, w: u64) {
+    for p in 0..pool.players.len() {
+        let v: view WeekVars = b.weeks[w]
+        let place = linsolve.Expr.new()
+        place.add_term(v.start[p], 1.0)
+        if v.sub1[p] is .Some(x) { place.add_term(x, 1.0) }
+        if v.sub2[p] is .Some(x) { place.add_term(x, 1.0) }
+        b.push_active(mut place, w, p, -1.0)
+        let armband = v.captain[p].plus(v.vice[p]).minus(v.start[p])
+        b.row("place", place.le(0.0))
+        b.row("armband", armband.le(0.0))
+        if !b.weeks[w].triple.is_empty() { b.row("triple", b.weeks[w].triple[p].le_expr(b.weeks[w].captain[p])) }
+    }
+    let start = b.weeks[w].start.clone()
+    let eleven = linsolve.sum(start)
+    b.push_chip(mut eleven, w, .BB, LINEUP - SQUAD)
+    b.row("eleven", eleven.equals(LINEUP))
+    for position in POSITIONS {
+        let quota = position.quota()
+        let e = sum_where(pool, start, { p => p.position == position })
+        b.row("least", e.clone().ge(quota.least.to_f64()))
+        b.push_chip(mut e, w, .BB, -1.0)
+        b.row("most", e.le(quota.most.to_f64()))
+    }
+    let v: view WeekVars = b.weeks[w]
+    let captain = linsolve.sum(v.captain)
+    let vice = linsolve.sum(v.vice)
+    let sub1 = linsolve.Expr.new()
+    let sub2 = linsolve.Expr.new()
+    for x in v.sub1 { if x is .Some(y) { sub1.add_term(y, 1.0) } }
+    for x in v.sub2 { if x is .Some(y) { sub2.add_term(y, 1.0) } }
+    b.push_chip(mut sub1, w, .BB, 1.0)
+    b.push_chip(mut sub2, w, .BB, 1.0)
+    b.row("captain", captain.equals(1.0))
+    b.row("vice", vice.equals(1.0))
+    b.row("sub1", sub1.equals(1.0))
+    b.row("sub2", sub2.equals(1.0))
+}
+
+/// A squad for one week, paid for with what the real one would bring. The real one comes back.
+priv fn Planner.add_free_hit(mut b: Planner, pool: Pool, w: u64, fh: linsolve.Var) {
+    let guest = b.weeks[w].guest.clone()
+    let regular = b.weeks[w].regular.clone()
+    let budget = linsolve.Expr.new()
+    let own: f64 = 0.0
+    for p in 0..guest.len() {
+        let price = pool.players[p].sell.to_f64() / 10.0
+        b.row("guest", guest[p].le_expr(fh))
+        b.row("regular", regular[p].le_expr(b.weeks[w].squad[p]))
+        budget.add_term(guest[p], price)
+        if w > 0 { budget.add_term(b.weeks[w - 1].squad[p], -price) } else if pool.players[p].owned { own += price }
+    }
+    if w > 0 { budget.add_term(b.weeks[w - 1].bank, -1.0) } else { own += pool.bank.to_f64() / 10.0 }
+    b.row("guest_budget", budget.le(own))
+    for position in POSITIONS {
+        let size = position.quota().squad.to_f64()
+        let guests = sum_where(pool, guest, { p => p.position == position })
+        let regulars = sum_where(pool, regular, { p => p.position == position })
+        guests.add_term(fh, -size)
+        regulars.add_term(fh, size)
+        b.row("guests", guests.equals(0.0))
+        b.row("regulars", regulars.equals(size))
+    }
+    b.limit_clubs(pool, guest, PER_CLUB, .Some(fh), { _ => true })
+    // Sales are counted, and as many come in as go out, unless the squad is new.
+    if w == 0 && [p.id for p in pool.players if p.owned].len() != 15 {
+        let e = b.bought(w)
+        e.add_term(fh, SQUAD)
+        b.row("no_moves", e.le(SQUAD))
+    }
+}
+
+priv fn Planner.add_transfers(mut b: Planner, pool: Pool, s: Settings, w: u64) {
+    let arcs = b.weeks[w].arcs.clone()
+    if w == 0 {
+        b.row("free_start", linsolve.sum([a.x for a in arcs]).equals(1.0))
+    } else {
+        for n in 1..MOST_FREE + 1 {
+            let e = linsolve.sum([a.x for a in arcs if a.from == n])
+            for a in b.weeks[w - 1].arcs { if a.to == n { e.add_term(a.x, -1.0) } }
+            b.row("free", e.equals(0.0))
+        }
+    }
+    for c in CHIPS {
+        let .Some(x) = b.chip(w, c) else { continue }
+        if c != .WC && c != .FH { continue }
+        b.row("free_chip", linsolve.sum([a.x for a in arcs if a.chip == .Some(c)]).equals_expr(x))
+    }
+    let sales = linsolve.Expr.new()
+    for p in 0..pool.players.len() { b.push_sale(mut sales, w, p, 1.0) }
+    b.push_count(mut sales, w, -1.0)
+    if b.chip(w, .WC) is .Some(wc) {
+        let unlimited = b.model.var("unlimited_${pool.weeks[w]}", upper: SQUAD)
+        sales.add_term(unlimited, -1.0)
+        b.row("unlimited", unlimited.le_expr(wc.times(SQUAD)))
+    }
+    b.row("count", sales.equals(0.0))
+    // Nobody pays for a transfer with free ones left.
+    if b.weeks[w].paid is .Some(paid) {
+        let most = std.num.min(s.weekly_hit_limit ?? 15, 15).to_f64()
+        let e = paid.times(1.0).minus(linsolve.sum([a.x for a in arcs if a.chip == .None && a.used == a.from]).times(most))
+        b.row("paid", e.le(0.0))
+    }
+}
+
+priv fn Planner.add_money(mut b: Planner, pool: Pool, s: Settings, w: u64) {
+    let v: view WeekVars = b.weeks[w]
+    let e = linsolve.Expr.new()
+    e.add_term(v.bank, 1.0)
+    let before: f64 = 0.0
+    if w > 0 { e.add_term(b.weeks[w - 1].bank, -1.0) } else { before = pool.bank.to_f64() / 10.0 }
+    for i in 0..pool.players.len() {
+        let p: view Player = pool.players[i]
+        e.add_term(v.buy[i], p.buy.to_f64() / 10.0)
+        e.add_term(v.sell[i], -p.buy.to_f64() / 10.0)
+        if v.sell_first[i] is .Some(x) { e.add_term(x, -p.sell.to_f64() / 10.0) }
+    }
+    let loss = s.itb_loss_per_transfer ?? 0.0
+    if w > 0 && loss != 0.0 { b.push_count(mut e, w, loss) }
+    b.row("bank", e.equals(before))
+}
+
+/// A holding is sold for its own price once. Bought back, it is like any other player.
+priv fn Planner.add_first_sales(mut b: Planner, pool: Pool) {
+    for p in 0..pool.players.len() {
+        let gone = linsolve.Expr.new()
+        for w in 0..pool.weeks.len() {
+            let .Some(first) = b.weeks[w].sell_first[p] else { continue }
+            if w > 0 { b.row("again", b.weeks[w].sell[p].le_expr(gone)) }
+            gone.add_term(first, 1.0)
+        }
+        if gone.terms.len() > 1 { b.row("first", gone.le(1.0)) }
+    }
+}
+
+priv fn Planner.add_chips(mut b: Planner, pool: Pool, s: Settings) {
+    for c in CHIPS {
+        let rule = s.chip_rule(c, pool.weeks)
+        let e = linsolve.Expr.new()
+        for w in 0..pool.weeks.len() { b.push_chip(mut e, w, c, 1.0) }
+        if e.terms.is_empty() || (rule.least == 0 && rule.most.to_u64() >= e.terms.len()) { continue }
+        b.row("chip_limit", e.between(rule.least.to_f64(), rule.most.to_f64()))
+    }
+    for w in 0..pool.weeks.len() {
+        let e = linsolve.Expr.new()
+        for c in CHIPS { b.push_chip(mut e, w, c, 1.0) }
+        if e.terms.len() > 1 { b.row("one_chip", e.le(1.0)) }
+        if b.chip(w, .TC) is .Some(tc) { b.row("triples", linsolve.sum(b.weeks[w].triple).equals_expr(tc)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The goal
+// ---------------------------------------------------------------------------
+
+/// What points in week `w` of the plan are worth.
+pub fn Settings.discount(s: Settings, w: u64) -> f64 { if s.objective == "regular" { 1.0 } else { s.decay_base.pow(w.to_f64()) } }
+
+/// What having 0, 1, ... 5 free transfers is worth.
+pub fn Settings.free_worth(s: Settings) -> Vec<f64> {
+    let t = s.ft_value_list
+    let out: Vec<f64> = []
+    let sum = 0.0
+    for step in [t.none, t.one, t.two, t.three, t.four, t.five] {
+        sum += step ?? s.ft_value
+        out.push(sum)
+    }
+    out
+}
+
+priv fn Planner.add_goal(mut b: Planner, pool: Pool, s: Settings, w: u64) {
+    let d = s.discount(w)
+    let goal = linsolve.Expr.new()
+    for i in 0..pool.players.len() {
+        let v: view WeekVars = b.weeks[w]
+        let p: view Player = pool.players[i]
+        let x = p.points[w] * d
+        let last = x * if p.position == .G { s.bench_weights.keeper } else { s.bench_weights.third }
+        b.push_active(mut goal, w, i, last)
+        goal.add_term(v.start[i], x - last)
+        goal.add_term(v.captain[i], x)
+        goal.add_term(v.vice[i], x * s.vcap_weight)
+        if v.sub1[i] is .Some(y) { goal.add_term(y, x * s.bench_weights.first - last) }
+        if v.sub2[i] is .Some(y) { goal.add_term(y, x * s.bench_weights.second - last) }
+        if !v.triple.is_empty() { goal.add_term(v.triple[i], x) }
+    }
+    let v: view WeekVars = b.weeks[w]
+    goal.add_term(v.bank, d * s.itb_value)
+    if v.paid is .Some(x) { goal.add_term(x, -d * s.hit_cost) }
+    b.push_count(mut goal, w, -d * (s.ft_use_penalty ?? 0.0))
+    // A week gains what its free transfers are worth over those of the week before.
+    let worth = s.free_worth()
+    let next = if w + 1 < pool.weeks.len() { s.discount(w + 1) } else { 0.0 }
+    for a in v.arcs { goal.add_term(a.x, worth[a.from.to_u64()] * (d - next)) }
+    b.goal.add(goal)
+}

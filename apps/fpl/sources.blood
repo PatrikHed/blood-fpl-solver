@@ -1,0 +1,76 @@
+/// The projection files in `data/`.
+namespace fpl_solver
+
+/// What a projection file holds.
+@derive(std.Json) pub struct Source {
+    pub name: str
+    pub format: str
+    pub weeks: Vec<u32>
+    /// Players the file says something about.
+    pub players: u64
+    /// Players the game does not know.
+    pub unknown: u64
+    pub notes: Vec<str>
+    /// Those with the most points.
+    pub best: Vec<Expected>
+}
+
+@derive(std.Json) pub struct Expected {
+    pub id: u32
+    pub name: str
+    pub club: str
+    pub position: str
+    pub price: f64
+    pub points: Vec<f64>
+    pub minutes: Vec<f64>
+    pub total: f64
+}
+
+pub fn describe(name: str, data: fpl.Projections, game: fpl.League) -> Source {
+    let best: Vec<Expected> = []
+    let unknown: u64 = 0
+    let covered: u64 = 0
+    for p in data.players {
+        if !p.covered { continue }
+        covered += 1
+        let .Some(e) = game.element(p.id) else {
+            unknown += 1
+            continue
+        }
+        let total = 0.0
+        for x in p.points { total += x }
+        best.push(Expected {
+            id: p.id,
+            name: e.web_name.clone(),
+            club: if game.club(e.team) is .Some(t) { t.short_name.clone() } else { "" },
+            position: if e.position() is .Some(q) { q.letter() } else { "" },
+            price: e.now_cost.to_f64() / 10.0,
+            points: p.points.clone(),
+            minutes: p.minutes.clone(),
+            total,
+        })
+    }
+    best.sort_by { a, b => b.total.cmp(a.total) }
+    Source { name: name.clone(), format: data.format.label(), weeks: data.weeks.clone(), players: covered, unknown, notes: data.notes.clone(), best: move best }
+}
+
+/// Reads projections without saving them.
+pub fn check_projections(name: str, bytes: [u8]) -> Source needs { std.sys.Host } fails { Stop } {
+    let game = league()?
+    let data = fpl.Projections.parse(bytes, game) catch { fpl.BadProjections { reason } => fail Stop { reason } }
+    let s = describe(name, data, game)
+    if s.players == s.unknown { fail Stop { reason: "none of the players in the file are in this season's game" } }
+    if game.next_week() is .Some(gw) && !s.weeks.contains(gw) {
+        s.notes.push("The file has nothing for the next gameweek, $gw. It covers ${s.weeks[0]} to ${s.weeks[s.weeks.len() - 1]}.")
+    }
+    s
+}
+
+/// Saves projections as `data/NAME.csv`, as they came.
+pub fn import_projections(name: str, bytes: [u8]) -> Source needs { std.sys.Host } fails { Stop } {
+    if !is_plain_name(name) { fail Stop { reason: "$name cannot be the name of a file" } }
+    if name == "mixed" { fail Stop { reason: "mixed stands for a mix of files: choose another name" } }
+    let s = check_projections(name, bytes)?
+    save_bytes("$DATA/$name.csv", bytes)?
+    s
+}

@@ -1,0 +1,114 @@
+/// The squad the plan starts from.
+namespace fpl
+
+/// A player in the squad. Prices are in steps of 0.1.
+@derive(std.Json, Copy) pub struct Holding {
+    pub element: u32
+    pub purchase_price: i64
+    pub selling_price: i64
+}
+
+@derive(std.Json, Copy) pub struct Account {
+    pub bank: i64
+    /// Free transfers, before those made this gameweek. None when they are unlimited.
+    pub limit: Option<i64> = .None
+    pub made: i64 = 0
+}
+
+@derive(std.Json) pub struct ChipState {
+    pub name: str
+    pub status_for_entry: str = ""
+}
+
+/// What `my-team` answers.
+@derive(std.Json) pub struct Team {
+    pub picks: Vec<Holding>
+    pub chips: Vec<ChipState> = []
+    pub transfers: Account
+}
+
+/// Nobody yet, and 100.0 to spend.
+pub fn Team.preseason() -> Team { Team { picks: [], transfers: Account { bank: 1000 } } }
+
+/// Whether the wildcard is being played right now. Only the `my-team` answer tells.
+pub fn Team.on_wildcard(t: Team) -> bool {
+    for c in t.chips { if c.name == "wildcard" && c.status_for_entry == "active" { return true } }
+    false
+}
+
+@derive(std.Json, Copy) pub struct PastTransfer {
+    pub event: u32
+    pub element_in: u32
+    pub element_in_cost: i64
+    pub element_out: u32
+    pub element_out_cost: i64
+}
+
+@derive(std.Json) pub struct PastChip {
+    pub name: str
+    pub event: u32
+}
+
+@derive(std.Json, Copy) pub struct PastWeek { pub event: u32 }
+
+/// What `entry/ID/history` answers.
+@derive(std.Json) pub struct History {
+    pub current: Vec<PastWeek>
+    pub chips: Vec<PastChip>
+}
+
+@derive(std.Json, Copy) pub struct PastPick { pub element: u32 }
+
+/// What `entry/ID/event/GW/picks` answers.
+@derive(std.Json) pub struct PastSquad { pub picks: Vec<PastPick> }
+
+/// What a player bought for `bought` and now worth `worth` sells for: half of a rise is lost.
+pub fn selling_price(bought: i64, worth: i64) -> i64 {
+    if worth <= bought { worth } else { bought + (worth - bought) / 2 }
+}
+
+/// The team that comes from replaying `transfers` (newest first, as the API lists them) on the
+/// squad of the first gameweek. Transfers made for the coming gameweek are not public.
+pub fn Team.replay(league: League, first: PastSquad, transfers: Vec<PastTransfer>, history: History, next: u32) -> Team {
+    let squad: Vec<Holding> = []
+    let bank = 1000
+    for p in first.picks {
+        let .Some(e) = league.element(p.element) else { continue }
+        let price = e.now_cost - e.cost_change_start
+        bank -= price
+        squad.push(Holding { element: p.element, purchase_price: price, selling_price: price })
+    }
+    let free_hits = [c.event for c in history.chips if c.name == "freehit"]
+    let wildcards = [c.event for c in history.chips if c.name == "wildcard"]
+    for i in 0..transfers.len() {
+        let t = transfers[transfers.len() - 1 - i]
+        if free_hits.contains(t.event) { continue }
+        bank += t.element_out_cost - t.element_in_cost
+        squad.retain { h => h.element != t.element_out }
+        squad.push(Holding { element: t.element_in, purchase_price: t.element_in_cost, selling_price: t.element_in_cost })
+    }
+    for i in 0..squad.len() {
+        let h = squad[i]
+        if league.element(h.element) is .Some(e) { squad[i].selling_price = selling_price(h.purchase_price, e.now_cost) }
+    }
+    let first_week = if history.current.is_empty() { next } else { history.current[0].event }
+    let free = 1
+    for w in first_week + 2..next + 1 {
+        if free_hits.contains(w - 1) || wildcards.contains(w - 1) { continue }
+        let made = [t.event for t in transfers if t.event == w - 1].len().to_i64()
+        free = std.num.min(std.num.max(free - made, 0) + 1, 5)
+    }
+    Team { picks: move squad, transfers: Account { bank, limit: .Some(free) } }
+}
+
+/// Applies pretended price changes to the players in the squad.
+pub fn Team.reprice(mut t: Team, league: League, changes: Vec<Vec<i64>>) {
+    for change in changes {
+        for i in 0..t.picks.len() {
+            let h = t.picks[i]
+            if h.element.to_i64() != change[0] { continue }
+            let .Some(e) = league.element(h.element) else { continue }
+            t.picks[i].selling_price = selling_price(h.purchase_price, e.now_cost + change[1])
+        }
+    }
+}

@@ -1,0 +1,10 @@
+/// The solver itself: settings, projections, the model and its answers. No host access.
+Package {
+    name: "fpl"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "linsolve", caps: [.Scheduler] }
+        Dep { name: "csv", source: .Blood }
+    ]
+}

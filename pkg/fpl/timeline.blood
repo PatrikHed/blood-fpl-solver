@@ -1,0 +1,151 @@
+/// A plan as a picture: one column for each gameweek, with lines from who leaves to who comes.
+namespace fpl
+
+priv const COLUMN: f64 = 168.0
+priv const GAP: f64 = 46.0
+priv const ROW: f64 = 36.0
+priv const BOX: f64 = 31.0
+priv const TOP: f64 = 92.0
+priv const MARGIN: f64 = 24.0
+/// Space between the eleven and the bench.
+priv const BENCH_GAP: f64 = 14.0
+
+/// A player's place in a column.
+priv struct Cell {
+    id: u32
+    name: str
+    position: Position
+    /// Empty where no points are known.
+    detail: str
+    mark: str
+    bench: bool
+    y: f64
+}
+
+priv struct Column {
+    title: str
+    detail: str
+    cells: Vec<Cell>
+}
+
+priv fn Position.color(p: Position) -> str {
+    match p {
+        .G => "#257de0"
+        .D => "#f47230"
+        .M => "#00b894"
+        .F => "#f2a600"
+    }
+}
+
+priv fn escaped(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+priv fn cell_of(id: u32, name: str, position: Position, detail: str, mark: str, bench: bool, place: u64) -> Cell {
+    let y = TOP + place.to_f64() * ROW + if bench { BENCH_GAP } else { 0.0 }
+    Cell { id, name: name.clone(), position, detail: detail.clone(), mark: mark.clone(), bench, y }
+}
+
+priv fn column_of(w: WeekPlan) -> Column {
+    let cells: Vec<Cell> = []
+    for x in w.lineup {
+        let mark = if x.captain { if w.chip == .Some("TC") { "TC" } else { "C" } } else if x.vice { "V" } else { "" }
+        cells.push(cell_of(x.id, x.name, x.position, expectation(x), mark, false, cells.len()))
+    }
+    for x in w.bench { cells.push(cell_of(x.id, x.name, x.position, expectation(x), "", true, cells.len())) }
+    Column {
+        title: if w.chip is .Some(c) { "GW${w.gw} · $c" } else { "GW${w.gw}" },
+        detail: "${std.text.fmt_f64_fixed(w.points, 1)} pts · FT ${w.free} · ITB ${std.text.fmt_f64_fixed(w.bank, 1)}${if w.paid > 0 { " · ${w.paid} hits" } else { "" }}",
+        cells: move cells,
+    }
+}
+
+priv fn expectation(x: Pick) -> str { "${std.text.fmt_f64_fixed(x.points, 1)} pts · ${decimals(x.minutes, 0)} min" }
+
+/// The squad before the first transfer. None for a new squad.
+priv fn squad_before(w: WeekPlan) -> Option<Column> {
+    if w.sells.is_empty() && !w.buys.is_empty() { return .None }
+    let cells: Vec<Cell> = []
+    let squad = w.resting.clone()
+    if squad.is_empty() {
+        squad = w.lineup.clone()
+        for x in w.bench { squad.push(x.clone()) }
+    }
+    for position in POSITIONS {
+        for m in w.sells { if m.position == position { cells.push(cell_of(m.id, m.name, position, "", "", false, cells.len())) } }
+        for x in squad {
+            if x.position != position || w.buys.find_index({ m => m.id == x.id }) is .Some(_) { continue }
+            cells.push(cell_of(x.id, x.name, position, "", "", false, cells.len()))
+        }
+    }
+    .Some(Column { title: "Squad", detail: "ITB ${std.text.fmt_f64_fixed(w.bank_before, 1)}", cells: move cells })
+}
+
+priv fn row_of(c: Column, id: u32) -> Option<f64> {
+    for x in c.cells { if x.id == id { return .Some(x.y) } }
+    .None
+}
+
+/// The plan as an SVG document.
+pub fn Plan.to_svg(p: Plan) -> str {
+    let columns: Vec<Column> = []
+    // The columns that the real squad played in, to find who leaves.
+    let real: Vec<u64> = []
+    if squad_before(p.weeks[0]) is .Some(c) {
+        real.push(0)
+        columns.push(c)
+    }
+    let lines = ""
+    for w in p.weeks {
+        let here = columns.len()
+        let c = column_of(w)
+        if !w.sells.is_empty() && !real.is_empty() {
+            let from = real[real.len() - 1]
+            for position in POSITIONS {
+                let sold = [m.id for m in w.sells if m.position == position]
+                let bought = [m.id for m in w.buys if m.position == position]
+                for i in 0..std.num.min(sold.len(), bought.len()) {
+                    let (.Some(a), .Some(b)) = (row_of(columns[from], sold[i]), row_of(c, bought[i])) else { continue }
+                    let x1 = left_of(from) + COLUMN
+                    let x2 = left_of(here)
+                    let bend = (x2 - x1) / 2.0
+                    lines.push("<path d=\"M${n(x1)} ${n(a + BOX / 2.0)}C${n(x1 + bend)} ${n(a + BOX / 2.0)} ${n(x2 - bend)} ${n(b + BOX / 2.0)} ${n(x2)} ${n(b + BOX / 2.0)}\"/>")
+                }
+            }
+        }
+        if w.chip != .Some("FH") { real.push(here) }
+        columns.push(move c)
+    }
+
+    let width = left_of(columns.len()) - GAP + MARGIN
+    let height = TOP + 15.0 * ROW + BENCH_GAP + 44.0
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${n(width)} ${n(height)}\" width=\"${n(width)}\" height=\"${n(height)}\" font-family=\"system-ui, sans-serif\">"
+    out.push("<title>Solution ${p.number + 1}: ${std.text.fmt_f64_fixed(p.points, 1)} points expected</title>")
+    out.push("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>")
+    out.push("<g fill=\"none\" stroke=\"#767676\" stroke-width=\"1.5\">$lines</g>")
+    for i in 0..columns.len() {
+        let c: view Column = columns[i]
+        let x = left_of(i)
+        out.push("<text x=\"${n(x)}\" y=\"46\" font-size=\"18\" font-weight=\"650\" fill=\"#191919\">${escaped(c.title)}</text>")
+        out.push("<text x=\"${n(x)}\" y=\"68\" font-size=\"12\" fill=\"#666666\">${escaped(c.detail)}</text>")
+        for k in c.cells {
+            out.push("<rect x=\"${n(x)}\" y=\"${n(k.y)}\" width=\"${n(COLUMN)}\" height=\"${n(BOX)}\" rx=\"4\" fill=\"${if k.bench { "#ffffff" } else { "#f1f1f1" }}\" stroke=\"#dedede\"/>")
+            out.push("<rect x=\"${n(x)}\" y=\"${n(k.y)}\" width=\"4\" height=\"${n(BOX)}\" fill=\"${k.position.color()}\"/>")
+            let middle = k.detail == ""
+            out.push("<text x=\"${n(x + 12.0)}\" y=\"${n(k.y + if middle { 20.0 } else { 14.0 })}\" font-size=\"12.5\" font-weight=\"600\" fill=\"#191919\">${escaped(k.name)}</text>")
+            if !middle { out.push("<text x=\"${n(x + 12.0)}\" y=\"${n(k.y + 26.0)}\" font-size=\"10\" fill=\"#666666\">${k.detail}</text>") }
+            if k.mark != "" { out.push("<text x=\"${n(x + COLUMN - 10.0)}\" y=\"${n(k.y + 20.0)}\" font-size=\"13\" font-weight=\"700\" text-anchor=\"end\" fill=\"#191919\">${k.mark}</text>") }
+        }
+    }
+    let x = MARGIN
+    for position in POSITIONS {
+        out.push("<rect x=\"${n(x)}\" y=\"${n(height - 26.0)}\" width=\"10\" height=\"10\" fill=\"${position.color()}\"/>")
+        out.push("<text x=\"${n(x + 16.0)}\" y=\"${n(height - 17.0)}\" font-size=\"12\" fill=\"#666666\">${position.code()}</text>")
+        x += 64.0
+    }
+    out.push("</svg>\n")
+    out
+}
+
+priv fn left_of(column: u64) -> f64 { MARGIN + column.to_f64() * (COLUMN + GAP) }
+
+/// A coordinate.
+priv fn n(x: f64) -> str { decimals(x, 1) }

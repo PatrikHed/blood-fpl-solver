@@ -1,0 +1,86 @@
+/// Which chips the settings let the solver play when.
+namespace fpl
+
+@derive(Copy, Eq, Show) pub enum Chip { WC, FH, BB, TC }
+
+pub const CHIPS: [Chip; 4] = [.WC, .FH, .BB, .TC]
+
+/// Whether a chip is played in a gameweek.
+@derive(Copy, Eq, Show) pub enum Play { No, Maybe, Yes }
+
+/// What the settings say about one chip.
+pub struct ChipRule {
+    /// For each gameweek of the plan.
+    pub weeks: Vec<Play>
+    pub least: u32
+    pub most: u32
+}
+
+/// The key of the chip in the settings.
+pub fn Chip.key(c: Chip) -> str {
+    match c {
+        .WC => "wc"
+        .FH => "fh"
+        .BB => "bb"
+        .TC => "tc"
+    }
+}
+
+pub fn Chip.label(c: Chip) -> str { c.key().upper() }
+
+pub fn Settings.used(s: Settings, c: Chip) -> Vec<u32> {
+    match c {
+        .WC => s.use_wc.clone()
+        .FH => s.use_fh.clone()
+        .BB => s.use_bb.clone()
+        .TC => s.use_tc.clone()
+    }
+}
+
+pub fn ChipWeeks.of(w: ChipWeeks, c: Chip) -> Vec<u32> {
+    match c {
+        .WC => w.wc.clone()
+        .FH => w.fh.clone()
+        .BB => w.bb.clone()
+        .TC => w.tc.clone()
+    }
+}
+
+pub fn ChipCounts.of(n: ChipCounts, c: Chip) -> u32 {
+    match c {
+        .WC => n.wc
+        .FH => n.fh
+        .BB => n.bb
+        .TC => n.tc
+    }
+}
+
+/// `use_*` says exactly when, and wins. Otherwise the chip may be played as often as its limit
+/// says, or once where it is allowed or forced.
+pub fn Settings.chip_rule(s: Settings, c: Chip, weeks: Vec<u32>) -> ChipRule {
+    let used = s.used(c)
+    let allowed = s.allowed_chip_gws.of(c)
+    let forced = s.forced_chip_gws.of(c)
+    if !used.is_empty() {
+        let n = used.len().to_u32()
+        return ChipRule { weeks: [if used.contains(w) { .Yes } else { .No } for w in weeks], least: n, most: n }
+    }
+    let limit = if allowed.is_empty() && forced.is_empty() { s.chip_limits.of(c) } else { 1 }
+    let out: Vec<Play> = []
+    for w in weeks {
+        let open = limit > 0 && !s.no_chip_gws.contains(w)
+        let named = (allowed.is_empty() || allowed.contains(w)) && (forced.is_empty() || forced.contains(w))
+        out.push(if open && named { .Maybe } else { .No })
+    }
+    ChipRule { weeks: move out, least: if forced.is_empty() { 0 } else { 1 }, most: limit }
+}
+
+/// The order of the chips.
+fn Chip.rank(c: Chip) -> u64 {
+    match c {
+        .WC => 0
+        .FH => 1
+        .BB => 2
+        .TC => 3
+    }
+}

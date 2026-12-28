@@ -1,0 +1,19 @@
+namespace fpl
+
+test "accents, case and punctuation do not matter" {
+    assert fold("Guðmundsson") == "gudmundsson"
+    assert fold("M.Ødegaard") == "m odegaard"
+    assert fold("Šeško") == "sesko"
+    assert fold("Groß") == "gross"
+}
+
+test "a name is alike when its words are all there" {
+    assert likeness("bruno fernandes", "bruno borges fernandes") == 100
+    assert likeness("fernandes bruno", "bruno fernandes") == 100
+    assert likeness("smith", "jones") < 40
+    assert likeness("", "jones") == 0
+}
+
+test "a misspelt name is closer than another one" {
+    assert likeness("haland", "haaland") > likeness("haland", "holland")
+}

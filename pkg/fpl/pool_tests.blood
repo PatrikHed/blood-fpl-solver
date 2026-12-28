@@ -1,0 +1,12 @@
+namespace fpl
+
+test "a quantile lies between its neighbours" {
+    assert quantile([4.0, 1.0, 3.0, 2.0], 0.5) == 2.5
+    assert quantile([1.0, 2.0], 1.0) == 2.0
+    assert quantile([], 0.5) == 0.0
+}
+
+test "prices come from text" {
+    assert price_points(.Some("8, 11.5"))? == [80.0, 115.0]
+    assert price_points(.Some(""))? == [] && price_points(.None)? == []
+}

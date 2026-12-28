@@ -1,0 +1,186 @@
+/// The command line.
+namespace fpl_solver
+
+priv const USAGE: str = "Usage: fpl-solver COMMAND [--SETTING VALUE ...]
+
+  serve        Open the web interface. --port 8080
+  solve        Find the best plan with the settings. --json yes prints it as JSON
+  simulate     Solve many times with noise. --count 100 --parallel 4 --use_binaries no
+  sensitivity  Show what the saved plans agree on. --gw 20 --wildcard no --all_gws no --top 15 --batch ID
+  compare      Try chips in different gameweeks. --wc none,20 --bb none,24,25 --parallel 4
+  import       Check a projection file and copy it to data/. --file FILE --name NAME
+  settings     List the settings
+
+Settings come from data/user_settings.json, then from --config FILE (several with ;), then from
+the command line, as in: solve --horizon 5 --use_wc [20]
+"
+
+/// The arguments after the command, as pairs of a name and a value.
+priv struct Args { pairs: Vec<(str, str)> }
+
+priv fn Args.parse(args: Vec<str>) -> Args fails { Stop } {
+    let out = Args { pairs: [] }
+    let i = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if !name.starts_with("--") { fail Stop { reason: "$name is not a setting: write --name value" } }
+        let key = name[2..name.len()].clone()
+        if key.contains("=") {
+            let first = key.split("=")[0].clone()
+            out.pairs.push((first.clone(), key[first.len() + 1..key.len()].clone()))
+            continue
+        }
+        if i == args.len() { fail Stop { reason: "$name needs a value" } }
+        out.pairs.push((move key, args[i].clone()))
+        i += 1
+    }
+    out
+}
+
+/// Takes the value of an argument that is not a setting.
+priv fn Args.take(mut a: Args, key: str) -> Option<str> {
+    let .Some(i) = a.pairs.find_index({ p => p.0 == key }) else { return .None }
+    let value = a.pairs[i].1.clone()
+    a.pairs.retain { p => p.0 != key }
+    .Some(value)
+}
+
+priv fn Args.number(mut a: Args, key: str) -> Option<u64> fails { Stop } {
+    let .Some(text) = a.take(key) else { return .None }
+    .Some(std.num.parse_u64(text) catch { _ => fail Stop { reason: "--$key takes a number, not $text" } })
+}
+
+priv fn Args.flag(mut a: Args, key: str) -> bool fails { Stop } {
+    let text = (a.take(key) ?? "no").lower()
+    let t: view str = text
+    match t {
+        "y" | "yes" | "true" | "on" | "1" => true
+        "n" | "no" | "false" | "off" | "0" => false
+        _ => fail Stop { reason: "--$key takes yes or no, not $text" }
+    }
+}
+
+/// Layers of settings: the files of `--config`, then the other arguments.
+priv fn Args.layers(mut a: Args) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let out: Vec<str> = []
+    for path in (a.take("config") ?? "").split(";") {
+        if path.trim() == "" { continue }
+        let .Some(text) = text_at(path.trim()) else {
+            std.sys.Stdio.eprintln("Warning: cannot read ${path.trim()}")
+            continue
+        }
+        let _ = std.json.Value.parse(text) catch { _ => {
+            std.sys.Stdio.eprintln("Warning: ${path.trim()} is not JSON")
+            continue
+        } }
+        out.push(text)
+    }
+    let own = std.json.object()
+    for p in a.pairs {
+        let json = fpl.json_of(p.0, p.1) catch { fpl.BadSettings { reason } => fail Stop { reason } }
+        own.push(p.0, std.json.Value.parse(json) ?? .Null)
+    }
+    out.push(own.finish().encode())
+    out
+}
+
+/// `user_settings.json` and the layers as one JSON object.
+priv fn merged(layers: Vec<str>) -> str needs { std.sys.Fs } fails { Stop } {
+    let all: Map<str, std.json.Value> = Map.new()
+    let texts: Vec<str> = [text_at(USER_SETTINGS) ?? "{}"]
+    for l in layers { texts.push(l.clone()) }
+    for t in texts {
+        let one = std.json.decode<Map<str, std.json.Value>>(t) catch { _ => fail Stop { reason: "the settings are not a JSON object" } }
+        one.for_each { k, v => all.insert(k.clone(), v.clone()) }
+    }
+    std.json.encode(all)
+}
+
+priv fn run(all: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    if all.contains("--help") || all.contains("-h") || (!all.is_empty() && all[0] == "help") {
+        print(USAGE)?
+        return
+    }
+    let bare = all.is_empty() || all[0].starts_with("--")
+    let command = if bare { "solve" } else { all[0].clone() }
+    let args = Args.parse(if bare { all.clone() } else { all.slice(1, all.len()) })?
+    let name: view str = command
+    match name {
+        "serve" => {
+            let port = args.number("port")? ?? 8080
+            if port == 0 || port > 65535 { fail Stop { reason: "--port goes from 1 to 65535" } }
+            serve(port.to_u16())?
+        }
+        "solve" => {
+            let batch = args.take("batch")
+            let json = args.flag("json")?
+            let layers = args.layers()?
+            // JSON on its own on the standard output.
+            if json { layers.push(r#"{"print_squads": false, "print_result_table": false, "print_transfer_chip_summary": false, "print_decay_metrics": false}"#) }
+            let found = solve(load_settings(layers)?, batch)?
+            if json { print("${std.json.encode(found)}\n")? }
+        }
+        "simulate" => {
+            let count = args.number("count")? ?? args.number("no")? ?? 100
+            let parallel = args.number("parallel")?
+            let binaries = args.flag("use_binaries")?
+            let layers = args.layers()?
+            simulate(merged(layers)?, load_settings(layers)?, count, parallel, binaries)?
+        }
+        "compare" => {
+            let parallel = args.number("parallel")?
+            let tries: Vec<Tries> = []
+            for c in fpl.CHIPS {
+                let .Some(text) = args.take(c.key()) else { continue }
+                let weeks: Vec<Option<u32>> = []
+                for part in text.split(",") {
+                    if part.trim() == "none" { weeks.push(.None) } else {
+                        weeks.push(.Some((std.num.parse_u64(part.trim()) catch { _ => fail Stop { reason: "--${c.key()} takes gameweeks and none, as in none,20,21" } }).to_u32()))
+                    }
+                }
+                tries.push(Tries { key: c.key(), weeks: move weeks })
+            }
+            if tries.is_empty() { fail Stop { reason: "say which chips to try when, as in --bb none,24,25 --fh none,29" } }
+            compare_chips(merged(args.layers()?)?, tries, parallel)?
+        }
+        "sensitivity" => {
+            let plans = saved_plans(args.take("batch"))
+            if plans.is_empty() { fail Stop { reason: "there are no saved plans to look at: run simulate first" } }
+            let top = args.number("top")?
+            let gw = (args.number("gw")? ?? fpl.weeks_of(plans)[0].to_u64()).to_u32()
+            if args.flag("all_gws")? { print_all_moves(plans, top)? } else if args.flag("wildcard")? { print_squads(plans, gw)? } else { print_moves(plans, gw, top)? }
+        }
+        "import" => {
+            let .Some(file) = args.take("file") else { fail Stop { reason: "say which file: --file FILE --name NAME" } }
+            let bytes = std.sys.Fs.read(file) catch { _ => fail Stop { reason: "cannot read $file" } }
+            let parts = file.split("/")
+            let source = import_projections(args.take("name") ?? parts[parts.len() - 1].replace(".csv", ""), bytes)?
+            print("Imported ${source.players} players for gameweeks ${source.weeks[0]} to ${source.weeks[source.weeks.len() - 1]} (${source.format}) as ${source.name}\n")?
+        }
+        "settings" => {
+            let defaults = std.json.decode<Map<str, std.json.Value>>(std.json.encode(std.json.decode<fpl.Settings>("{}") catch { _ => return })) catch { _ => return }
+            let group = ""
+            for f in fpl.fields() {
+                if f.group != group {
+                    group = f.group.clone()
+                    print("\n$group\n")?
+                }
+                print("  --${f.key} ${(defaults.get_cloned(f.key) ?? .Null).encode()}\n      ${f.help}${if f.kind == "choice" { " One of ${std.text.join(f.options, ", ")}." } else { "" }}\n")?
+            }
+        }
+        _ => fail Stop { reason: "there is no command $command. Try help." }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0
+        } catch { Stop { reason } => {
+            std.sys.Stdio.eprintln("Error: $reason")
+            1
+        } }
+    }
+}

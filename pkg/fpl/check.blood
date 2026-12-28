@@ -1,0 +1,59 @@
+/// Refuses settings that speak of players or gameweeks the plan does not have, all at once.
+namespace fpl
+
+priv struct Checker {
+    first: u32
+    last: u32
+    wrong: Vec<str>
+}
+
+priv fn Checker.week(mut c: Checker, key: str, gw: u32) {
+    if gw < c.first || gw > c.last { c.wrong.push("$key: gameweek $gw is outside the plan (${c.first} to ${c.last})") }
+}
+
+priv fn Checker.weeks(mut c: Checker, key: str, list: Vec<u32>) { for gw in list { c.week(key, gw) } }
+
+priv fn Checker.player(mut c: Checker, pool: Pool, key: str, id: u32) {
+    if pool.index_of(id) is .None { c.wrong.push("$key: player $id is not in the game or not in the projections") }
+}
+
+pub fn Pool.check(pool: Pool, s: Settings) fails { Unsolvable, BadSettings } {
+    let next = pool.weeks[0]
+    let c = Checker { first: next, last: pool.weeks[pool.weeks.len() - 1], wrong: [] }
+    for chip in CHIPS {
+        let used = s.used(chip)
+        c.weeks("use_${chip.key()}", used)
+        c.weeks("forced_chip_gws ${chip.key()}", s.forced_chip_gws.of(chip))
+        for gw in used {
+            if s.no_chip_gws.contains(gw) { c.wrong.push("use_${chip.key()} and no_chip_gws disagree about gameweek $gw") }
+            for other in CHIPS {
+                if chip.rank() < other.rank() && s.used(other).contains(gw) { c.wrong.push("only one chip can be played in gameweek $gw") }
+            }
+        }
+        let rule = s.chip_rule(chip, pool.weeks)
+        if used.is_empty() && rule.least > 0 && !rule.weeks.contains(.Maybe) { c.wrong.push("forced_chip_gws leaves no gameweek for ${chip.key()}") }
+    }
+    c.weeks("no_transfer_gws", s.no_transfer_gws)
+    c.weeks("no_chip_gws", s.no_chip_gws)
+    if s.iteration_criteria == "target_gws_transfer_in" && s.num_iterations > 1 { c.weeks("iteration_target", s.iteration_target) }
+    for pair in s.force_ft_state_lb { c.week("force_ft_state_lb", pair[0]) }
+    for pair in s.force_ft_state_ub { c.week("force_ft_state_ub", pair[0]) }
+    if s.no_gk_rotation_after is .Some(gw) && gw < next { c.week("no_gk_rotation_after", gw) }
+    for id in s.locked { c.player(pool, "locked", id) }
+    for id in s.locked_fh { c.player(pool, "locked_fh", id) }
+    for x in player_weeks("locked_next_gw", s.locked_next_gw, next)? {
+        c.player(pool, "locked_next_gw", x.0)
+        c.week("locked_next_gw", x.1)
+    }
+    // Banning someone who was left out already is fine.
+    for x in player_weeks("banned_next_gw", s.banned_next_gw, next)? {
+        if pool.index_of(x.0) is .Some(_) { c.week("banned_next_gw", x.1) }
+    }
+    for b in s.booked_transfers {
+        let .Some(gw) = b.gw else { continue }
+        c.week("booked_transfers", gw)
+        if b.transfer_in is .Some(id) { c.player(pool, "booked_transfers", id) }
+        if b.transfer_out is .Some(id) { c.player(pool, "booked_transfers", id) }
+    }
+    if !c.wrong.is_empty() { fail Unsolvable { reason: std.text.join(c.wrong, "\n") } }
+}

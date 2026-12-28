@@ -1,0 +1,54 @@
+/// Reads the FPL API, no more often than needed.
+///
+/// `curl` makes the requests: the API only speaks TLS 1.2, and Blood's own client only TLS 1.3.
+namespace fpl_solver
+
+/// How long an answer stays good.
+priv const FRESH_NS: i64 = 300_000_000_000
+
+/// The text of an FPL API answer, from `.cache` if it is recent. When the API cannot be reached, an
+/// old one has to do.
+pub fn api_text(path: str) -> str needs { std.sys.Host } fails { Stop } {
+    let file = "$CACHE/${path.replace("/", "-")}.json"
+    let age = try { std.sys.Clock.wall().ns - std.sys.Fs.stat(file)?.modified.ns } catch { _ => std.i64.MAX }
+    if age < FRESH_NS { if text_at(file) is .Some(text) { return text } }
+    let draft = "$file.part"
+    let trouble = try {
+        std.sys.Fs.make_dir_all(CACHE)?
+        let c = std.sys.command("curl")
+        for a in ["--silent", "--show-error", "--fail", "--compressed", "--proto", "=https", "--max-time", "30", "--output", draft.clone(), "${fpl.API}/$path/"] {
+            std.sys.arg(mut c, a)
+        }
+        let done = std.sys.Process.run_status(c)?
+        if done.status == (.Code { code: 0 }) {
+            std.sys.Fs.rename(draft, file)?
+            ""
+        } else { done.stderr.trim() }
+    } catch { _ => "curl is not installed, or .cache cannot be written" }
+    if text_at(file) is .Some(text) {
+        if trouble != "" { std.sys.Stdio.eprintln("Warning: cannot reach the FPL API, so this uses what it said earlier. $trouble") }
+        return text
+    }
+    fail Stop { reason: "cannot read ${fpl.API}/$path/ (offline, or the game is being updated?). $trouble" }
+}
+
+/// An answer of the API as a value.
+priv fn answer<T: std.Json>(path: str) -> T needs { std.sys.Host } fails { Stop } {
+    let text = api_text(path)?
+    std.json.decode<T>(text) catch { _ => fail Stop { reason: "the FPL API answered something unexpected for $path" } }
+}
+
+pub fn league() -> fpl.League needs { std.sys.Host } fails { Stop } { answer<fpl.League>("bootstrap-static")? }
+
+pub fn fixtures() -> Vec<fpl.Fixture> needs { std.sys.Host } fails { Stop } { answer<Vec<fpl.Fixture>>("fixtures")? }
+
+/// The team with this ID, put together from its public history.
+pub fn team_by_id(league: fpl.League, id: u32) -> fpl.Team needs { std.sys.Host } fails { Stop } {
+    let .Some(next) = league.next_week() else { fail Stop { reason: "the season is over" } }
+    let history = answer<fpl.History>("entry/$id/history")?
+    if history.current.is_empty() { fail Stop { reason: "team $id has not played yet: use preseason, or team_data json" } }
+    let first = history.current[0].event
+    let squad = answer<fpl.PastSquad>("entry/$id/event/$first/picks")?
+    let moves = answer<Vec<fpl.PastTransfer>>("entry/$id/transfers")?
+    fpl.Team.replay(league, squad, moves, history, next)
+}

@@ -1,0 +1,35 @@
+namespace fpl
+
+priv fn element(id: u32, cost: i64, change: i64) -> Element {
+    Element { id, web_name: "P$id", element_type: 3, team: 1, now_cost: cost, cost_change_start: change }
+}
+
+priv fn moved(event: u32, out: u32, got: i64, into: u32, paid: i64) -> PastTransfer {
+    PastTransfer { event, element_out: out, element_out_cost: got, element_in: into, element_in_cost: paid }
+}
+
+test "half of a rise is lost and all of a fall" {
+    assert selling_price(50, 53) == 51
+    assert selling_price(50, 50) == 50
+    assert selling_price(50, 47) == 47
+}
+
+test "the squad is replayed from the first gameweek" {
+    let league = League { elements: [element(1, 55, 5), element(2, 60, 0), element(3, 73, 0), element(4, 80, 0)], teams: [], events: [] }
+    let history = History { current: [PastWeek { event: 1 }], chips: [PastChip { name: "freehit", event: 3 }] }
+    // Newest first. The one on Free Hit left no trace in the squad.
+    let transfers: Vec<PastTransfer> = [moved(4, 1, 52, 3, 70), moved(3, 2, 60, 4, 80)]
+    let t = Team.replay(league, PastSquad { picks: [PastPick { element: 1 }, PastPick { element: 2 }] }, transfers, history, 6)
+    assert t.transfers.bank == 1000 - 50 - 60 + 52 - 70
+    assert t.picks.len() == 2
+    assert t.picks[1].element == 3 && t.picks[1].selling_price == 71
+    // 1 in GW2, 2 in GW3, kept on Free Hit, 2 in GW4 less one, plus one: 2 in GW5, 3 in GW6.
+    assert t.transfers.limit == .Some(3)
+}
+
+test "a pretended rise only counts by half for a holding" {
+    let league = League { elements: [element(1, 50, 0)], teams: [], events: [] }
+    let t = Team { picks: [Holding { element: 1, purchase_price: 50, selling_price: 50 }], transfers: Account { bank: 0 } }
+    t.reprice(league, [[1, 3], [9, 1]])
+    assert t.picks[0].selling_price == 51
+}

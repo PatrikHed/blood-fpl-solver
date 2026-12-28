@@ -1,0 +1,431 @@
+/// Every setting, its default, and how a value from a file, the command line or the web form
+/// becomes one.
+namespace fpl
+
+/// Weights of the bench places in the objective: the goalkeeper, then the outfield substitutes in
+/// order.
+@derive(std.Json, Copy, Eq, Show) pub struct BenchWeights {
+    @std.Json(rename: "0") pub keeper: f64 = 0.03
+    @std.Json(rename: "1") pub first: f64 = 0.21
+    @std.Json(rename: "2") pub second: f64 = 0.06
+    @std.Json(rename: "3") pub third: f64 = 0.002
+}
+
+/// What going from one free transfer fewer to this many is worth. `ft_value` fills the gaps.
+@derive(std.Json, Copy, Eq, Show) pub struct TransferValues {
+    @std.Json(rename: "0", omit_empty) pub none: Option<f64> = .None
+    @std.Json(rename: "1", omit_empty) pub one: Option<f64> = .None
+    @std.Json(rename: "2", omit_empty) pub two: Option<f64> = .None
+    @std.Json(rename: "3", omit_empty) pub three: Option<f64> = .None
+    @std.Json(rename: "4", omit_empty) pub four: Option<f64> = .None
+    @std.Json(rename: "5", omit_empty) pub five: Option<f64> = .None
+}
+
+@derive(std.Json, Copy, Eq, Show) pub struct ChipCounts {
+    pub wc: u32 = 0
+    pub fh: u32 = 0
+    pub bb: u32 = 0
+    pub tc: u32 = 0
+}
+
+@derive(std.Json, Eq, Show) pub struct ChipWeeks {
+    pub wc: Vec<u32> = []
+    pub fh: Vec<u32> = []
+    pub bb: Vec<u32> = []
+    pub tc: Vec<u32> = []
+}
+
+/// A transfer that has to happen. Either player may be left open.
+@derive(std.Json, Copy, Eq, Show) pub struct Booking {
+    @std.Json(omit_empty) pub gw: Option<u32> = .None
+    @std.Json(omit_empty) pub transfer_in: Option<u32> = .None
+    @std.Json(omit_empty) pub transfer_out: Option<u32> = .None
+}
+
+/// Prices of players to own, as text: `"8,11.5"` asks for one player at each.
+@derive(std.Json, Eq, Show) pub struct PickPrices {
+    @std.Json(rename: "G") pub keepers: Option<str> = .Some("")
+    @std.Json(rename: "D") pub defenders: Option<str> = .Some("")
+    @std.Json(rename: "M") pub midfielders: Option<str> = .Some("")
+    @std.Json(rename: "F") pub forwards: Option<str> = .Some("")
+}
+
+/// The settings of one solve. Names and defaults are those of open-fpl-solver.
+@derive(std.Json) pub struct Settings {
+    pub horizon: u32 = 8
+    pub objective: str = "decay"
+    pub decay_base: f64 = 0.9
+    pub ft_value: f64 = 1.5
+    pub ft_value_list: TransferValues = TransferValues { two: .Some(2.0), three: .Some(1.6), four: .Some(1.3), five: .Some(1.1) }
+    pub ft_use_penalty: Option<f64> = .Some(0.2)
+    pub bench_weights: BenchWeights = BenchWeights {}
+    pub vcap_weight: f64 = 0.1
+    pub itb_value: f64 = 0.08
+    pub itb_loss_per_transfer: Option<f64> = .Some(0.0)
+    pub hit_cost: f64 = 4.0
+
+    pub datasource: Option<str> = .Some("solio")
+    pub data_weights: Map<str, f64> = Map.new()
+    pub export_data: str = "mixed.csv"
+    pub team_data: str = "id"
+    pub team_id: Option<u32> = .None
+    pub team_json: Option<str> = .None
+    pub preseason: bool = false
+    pub override_next_gw: Option<u32> = .None
+    pub price_changes: Vec<Vec<i64>> = []
+
+    pub xmin_lb: f64 = 300.0
+    pub ev_per_price_cutoff: f64 = 30.0
+    pub keep_top_ev_percent: f64 = 5.0
+    pub keep: Vec<u32> = []
+
+    pub banned: Vec<u32> = []
+    pub locked: Vec<u32> = []
+    pub banned_next_gw: Vec<std.json.Value> = []
+    pub locked_next_gw: Vec<std.json.Value> = []
+    pub banned_fh: Vec<u32> = []
+    pub locked_fh: Vec<u32> = []
+    pub pick_prices: Option<PickPrices> = .None
+
+    pub no_transfer_last_gws: Option<u32> = .Some(2)
+    pub no_transfer_gws: Vec<u32> = []
+    pub no_transfer_by_position: Vec<str> = []
+    pub no_future_transfer: bool = false
+    pub no_trs_except_wc: bool = false
+    pub num_transfers: Option<u32> = .None
+    pub future_transfer_limit: Option<u32> = .None
+    pub weekly_hit_limit: Option<u32> = .Some(0)
+    pub hit_limit: Option<u32> = .None
+    pub force_ft_state_lb: Vec<Vec<u32>> = []
+    pub force_ft_state_ub: Vec<Vec<u32>> = []
+    pub transfer_itb_buffer: Option<f64> = .None
+    pub booked_transfers: Vec<Booking> = []
+    pub only_booked_transfers: bool = false
+
+    pub use_wc: Vec<u32> = []
+    pub use_fh: Vec<u32> = []
+    pub use_bb: Vec<u32> = []
+    pub use_tc: Vec<u32> = []
+    pub chip_limits: ChipCounts = ChipCounts {}
+    pub allowed_chip_gws: ChipWeeks = ChipWeeks {}
+    pub forced_chip_gws: ChipWeeks = ChipWeeks {}
+    pub no_chip_gws: Vec<u32> = []
+
+    pub no_opposing_play: std.json.Value = .Bool(false)
+    pub opposing_play_group: str = "position"
+    pub opposing_play_penalty: f64 = 0.5
+    pub max_defenders_per_team: u32 = 3
+    pub double_defense_pick: bool = false
+    pub no_gk_rotation_after: Option<u32> = .None
+
+    pub num_iterations: u32 = 1
+    pub iteration_criteria: str = "this_gw_transfer_in_out"
+    pub iteration_difference: u32 = 1
+    pub iteration_target: Vec<u32> = []
+    pub randomized: bool = false
+    pub randomization_seed: Option<u64> = .None
+    pub randomization_strength: f64 = 1.0
+
+    pub secs: f64 = 600.0
+    pub gap: f64 = 0.0
+
+    pub verbose: bool = true
+    pub print_squads: bool = true
+    pub print_transfer_chip_summary: bool = true
+    pub print_result_table: bool = true
+    pub print_decay_metrics: bool = false
+    pub report_decay_base: Vec<f64> = [0.85, 1.0, 1.017]
+    pub hide_transfers: bool = false
+    pub export_image: bool = false
+    pub solutions_file: Option<str> = .Some("")
+    pub solutions_file_player_type: str = "name"
+    pub save_squads: bool = true
+
+    pub generate_binary_files: bool = false
+    pub binary_file_weights: Map<str, f64> = Map.new()
+    pub binary_fixture_settings: Map<str, Map<str, Map<str, std.json.Value>>> = Map.new()
+}
+
+/// Settings of open-fpl-solver that mean nothing here. They are accepted and ignored.
+priv const RETIRED: [str; 8] = ["solver", "single_solve", "delete_tmp", "solve_name", "random_seed", "presolve", "dataframe_format", "run_no"]
+
+priv fn retired(key: str) -> bool {
+    for r in RETIRED { if r == key { return true } }
+    false
+}
+
+/// What the web form and the command line need to know about a setting.
+@derive(std.Json) pub struct Field {
+    pub key: str
+    pub group: str
+    /// How to edit it: `int`, `number`, `bool`, `text`, `choice`, `weeks`, `players`, ...
+    pub kind: str
+    pub label: str
+    pub help: str
+    /// The values of a `choice`, or the keys of a table.
+    pub options: Vec<str> = []
+    /// Whether it may be left empty.
+    pub optional: bool = false
+}
+
+/// Something wrong with the settings, in words for the user.
+@derive(Show) pub struct BadSettings { pub reason: str }
+
+/// All settings, in the order of the form.
+pub fn fields() -> Vec<Field> {
+    let out: Vec<Field> = []
+    let g = "Basics"
+    out.push(field("horizon", g, "int", "Horizon", "How many gameweeks to plan."))
+    out.push(field("decay_base", g, "number", "Decay", "What a point is worth one gameweek later. 0.9 takes off 10% a week."))
+    out.push(choice("objective", g, "Objective", "Whether Decay applies.", ["decay", "regular"]))
+    out.push(choice("team_data", g, "Team from", "A team ID gives your team as of the last deadline. A saved team also has the transfers you have made since.", ["id", "json", "json_string"]))
+    out.push(optional("team_id", g, "int", "Team ID", "The number in the address of your Points page."))
+    out.push(field("preseason", g, "bool", "Preseason", "Pick a new squad for 100.0 and ignore the team."))
+    out.push(optional("datasource", g, "source", "Projections", "The CSV file in data/ to use, or a mix of several."))
+    out.push(field("secs", g, "number", "Time limit", "Seconds for each solution."))
+
+    g = "Chips"
+    out.push(field("use_wc", g, "weeks", "Wildcard in", "Gameweeks to play it."))
+    out.push(field("use_fh", g, "weeks", "Free Hit in", "Gameweeks to play it."))
+    out.push(field("use_bb", g, "weeks", "Bench Boost in", "Gameweeks to play it."))
+    out.push(field("use_tc", g, "weeks", "Triple Captain in", "Gameweeks to play it."))
+    out.push(with_options("chip_limits", g, "counts", "Chips to place", "How many of each chip the solver may play where it likes.", ["wc", "fh", "bb", "tc"]))
+    out.push(with_options("allowed_chip_gws", g, "chip_weeks", "Allowed gameweeks", "The solver may play the chip once, in one of these.", ["wc", "fh", "bb", "tc"]))
+    out.push(with_options("forced_chip_gws", g, "chip_weeks", "Forced gameweeks", "The solver has to play the chip in one of these.", ["wc", "fh", "bb", "tc"]))
+    out.push(field("no_chip_gws", g, "weeks", "No chips in", "Gameweeks without chips."))
+
+    g = "Players"
+    out.push(field("locked", g, "players", "Locked", "Always in the squad. Free Hit squads are separate."))
+    out.push(field("banned", g, "players", "Banned", "Never in the squad. Free Hit squads are separate."))
+    out.push(field("locked_next_gw", g, "player_weeks", "Locked for a gameweek", "In the squad for one gameweek, the next unless you give another."))
+    out.push(field("banned_next_gw", g, "player_weeks", "Banned for a gameweek", "Out of the squad for one gameweek, the next unless you give another."))
+    out.push(field("locked_fh", g, "players", "Locked on Free Hit", "Always in the Free Hit squad."))
+    out.push(field("banned_fh", g, "players", "Banned on Free Hit", "Never in the Free Hit squad."))
+    out.push(with_options("pick_prices", g, "prices", "Price points", "Own a player at each price, give or take 0.2. Separate prices with commas.", ["G", "D", "M", "F"]))
+
+    g = "Transfers"
+    out.push(optional("weekly_hit_limit", g, "int", "Hits per gameweek", "Most transfers to pay for in one gameweek. Empty for no limit."))
+    out.push(optional("hit_limit", g, "int", "Hits in total", "Most transfers to pay for over the horizon."))
+    out.push(optional("num_transfers", g, "int", "Transfers now", "Make exactly this many in the next gameweek."))
+    out.push(optional("future_transfer_limit", g, "int", "Transfers later", "Most transfers after the next gameweek."))
+    out.push(optional("no_transfer_last_gws", g, "int", "Quiet end", "No transfers in this many gameweeks at the end of the horizon."))
+    out.push(field("no_transfer_gws", g, "weeks", "No transfers in", "Gameweeks without transfers."))
+    out.push(with_options("no_transfer_by_position", g, "positions", "Positions to leave alone", "No transfers in these after the next gameweek, except on Wildcard.", ["G", "D", "M", "F"]))
+    out.push(field("no_future_transfer", g, "bool", "Only the next gameweek", "Plan no transfers after it."))
+    out.push(field("no_trs_except_wc", g, "bool", "Only on Wildcard", "No other transfers."))
+    out.push(field("booked_transfers", g, "bookings", "Booked transfers", "Transfers that have to happen."))
+    out.push(field("only_booked_transfers", g, "bool", "Nothing but booked", "Only booked transfers in the next gameweek."))
+    out.push(field("force_ft_state_lb", g, "week_pairs", "Free transfers, at least", "Pairs of a gameweek and a number."))
+    out.push(field("force_ft_state_ub", g, "week_pairs", "Free transfers, at most", "Pairs of a gameweek and a number."))
+    out.push(optional("transfer_itb_buffer", g, "number", "Money left over", "Keep this much in the bank in gameweeks with transfers."))
+
+    g = "Values"
+    out.push(field("ft_value", g, "number", "Free transfer", "Points for an extra free transfer where the table below says nothing."))
+    out.push(with_options("ft_value_list", g, "numbers", "Free transfers by number", "Points for going up to this many free transfers.", ["0", "1", "2", "3", "4", "5"]))
+    out.push(optional("ft_use_penalty", g, "number", "Transfer penalty", "Points off for each transfer, against pointless ones."))
+    out.push(field("hit_cost", g, "number", "Hit cost", "Points off for each transfer you pay for."))
+    out.push(field("itb_value", g, "number", "Money in the bank", "Points for each 1.0 left over."))
+    out.push(optional("itb_loss_per_transfer", g, "number", "Price allowance", "Money to set aside for each later transfer, as prices move."))
+    out.push(with_options("bench_weights", g, "numbers", "Bench", "The share of a substitute's points that counts: goalkeeper, then the outfield substitutes in order.", ["0", "1", "2", "3"]))
+    out.push(field("vcap_weight", g, "number", "Vice-captain", "The share of the vice-captain's points that counts extra."))
+
+    g = "Line-up"
+    out.push(choice("no_opposing_play", g, "Players who meet", "Whether to start players whose teams play each other.", ["false", "true", "penalty"]))
+    out.push(choice("opposing_play_group", g, "Which of them", "Whose meetings matter.", ["position", "all"]))
+    out.push(field("opposing_play_penalty", g, "number", "Penalty", "For each player of a pair who meet, so a pair costs twice this."))
+    out.push(field("max_defenders_per_team", g, "int", "Defenders from a team", "Most defenders and goalkeepers from one team."))
+    out.push(field("double_defense_pick", g, "bool", "Double up in defence", "Start none or at least two defenders and goalkeepers of a team."))
+    out.push(optional("no_gk_rotation_after", g, "int", "One goalkeeper after", "Keep the goalkeeper who starts in this gameweek."))
+
+    g = "Player pool"
+    out.push(field("xmin_lb", g, "number", "Minutes", "Leave out players expected to play fewer minutes than this in all."))
+    out.push(field("ev_per_price_cutoff", g, "number", "Value cut-off", "Leave out this percentage of players with the fewest points for their price."))
+    out.push(field("keep_top_ev_percent", g, "number", "Always keep", "Keep this percentage of players with the most points."))
+    out.push(field("keep", g, "players", "Keep", "Players to consider in any case."))
+    out.push(field("price_changes", g, "price_changes", "Price changes", "Pretend that prices have changed. In steps of 0.1."))
+    out.push(optional("override_next_gw", g, "int", "Start in gameweek", "Instead of the next one."))
+
+    g = "Several solutions"
+    out.push(field("num_iterations", g, "int", "Solutions", "How many different ones to find."))
+    out.push(choice("iteration_criteria", g, "Different in", "What has to change from one solution to the next.", ["this_gw_transfer_in_out", "this_gw_transfer_in", "this_gw_transfer_out", "target_gws_transfer_in", "chip_gws", "this_gw_lineup"]))
+    out.push(field("iteration_difference", g, "int", "Changed players", "How many starters have to change, for solutions that differ in their line-up."))
+    out.push(field("iteration_target", g, "weeks", "Gameweeks to change", "For solutions that differ in the players in, in chosen gameweeks."))
+    out.push(field("randomized", g, "bool", "Random noise", "Shake the projections. Players sure of their minutes move least."))
+    out.push(optional("randomization_seed", g, "int", "Seed", "The same seed gives the same noise."))
+    out.push(field("randomization_strength", g, "number", "Strength", "Multiplies the noise."))
+    out.push(field("gap", g, "number", "Gap", "Stop when the solution is proved to be this close to the best. 0.01 is 1%."))
+
+    g = "Files and output"
+    out.push(field("data_weights", g, "weights", "Mix", "Weights of the projection files, when Projections is a mix."))
+    out.push(field("export_data", g, "text", "Save the mix as", "A file in data/."))
+    out.push(optional("team_json", g, "json_text", "Team as JSON", "What my-team answers, for a team that is not in a file."))
+    out.push(field("export_image", g, "bool", "Save a picture", "An SVG timeline of each solution in data/images."))
+    out.push(optional("solutions_file", g, "text", "Collect solutions in", "A CSV file that gets a line for each solution."))
+    out.push(choice("solutions_file_player_type", g, "Players in it as", "", ["name", "id"]))
+    out.push(field("save_squads", g, "bool", "Summaries in it", ""))
+    out.push(field("report_decay_base", g, "number_list", "Decay values to report", ""))
+    out.push(field("print_decay_metrics", g, "bool", "Print decay values", ""))
+    out.push(field("print_squads", g, "bool", "Print squads", ""))
+    out.push(field("print_transfer_chip_summary", g, "bool", "Print transfers", ""))
+    out.push(field("print_result_table", g, "bool", "Print results", ""))
+    out.push(field("hide_transfers", g, "bool", "Hide transfers in results", ""))
+    out.push(field("verbose", g, "bool", "Print progress", ""))
+    out.push(field("generate_binary_files", g, "bool", "Make fixture files", "Write the files below before a simulation."))
+    out.push(field("binary_file_weights", g, "weights", "Weights of fixture files", "How often a simulation uses each."))
+    out.push(field("binary_fixture_settings", g, "json", "Fixture files", "See data/binary_fixtures.md."))
+    out
+}
+
+priv fn field(key: str, group: str, kind: str, label: str, help: str) -> Field {
+    Field { key: key.clone(), group: group.clone(), kind: kind.clone(), label: label.clone(), help: help.clone() }
+}
+
+priv fn optional(key: str, group: str, kind: str, label: str, help: str) -> Field { Field { optional: true, ..field(key, group, kind, label, help) } }
+
+priv fn with_options(key: str, group: str, kind: str, label: str, help: str, move options: Vec<str>) -> Field {
+    Field { options: move options, ..field(key, group, kind, label, help) }
+}
+
+priv fn choice(key: str, group: str, label: str, help: str, move options: Vec<str>) -> Field { with_options(key, group, "choice", label, help, move options) }
+
+// ---------------------------------------------------------------------------
+// From JSON
+// ---------------------------------------------------------------------------
+
+/// The settings that come from putting `layers` on top of each other, later ones winning, and
+/// remarks about keys that do nothing. A layer is the text of a JSON object.
+pub fn Settings.from_layers(layers: [str]) -> (Settings, Vec<str>) fails { BadSettings } {
+    let merged: Map<str, std.json.Value> = Map.new()
+    for text in layers {
+        let layer = std.json.decode<Map<str, std.json.Value>>(text) catch {
+            std.json.Bad { at, .. } => fail BadSettings { reason: "the settings are not a JSON object (character $at)" },
+        }
+        layer.for_each { key, value => merged.insert(key.clone(), value.clone()) }
+    }
+    let notes: Vec<str> = []
+    let known = [f.key.clone() for f in fields()]
+    for key in merged.keys_view() {
+        if known.contains(key) { continue }
+        notes.push(if retired(key) { "$key does nothing with LinSolve" } else { "$key is not a setting" })
+    }
+    let s = std.json.decode<Settings>(std.json.encode(merged)) catch {
+        std.json.Bad { field: name, expected, .. } => fail BadSettings { reason: "${name ?? "a setting"} should be ${in_words(expected)}" },
+    }
+    s.check()?
+    (s, notes)
+}
+
+/// What a type of a field in JSON is to the user.
+pub fn in_words(kind: str) -> str {
+    match kind {
+        "u32" | "u64" => "a whole number"
+        "f64" => "a number"
+        "bool" => "true or false"
+        "str" => "text"
+        "array" | "Vec" => "a list"
+        _ => kind.clone()
+    }
+}
+
+priv fn Settings.check(s: Settings) fails { BadSettings } {
+    if s.horizon == 0 { fail BadSettings { reason: "horizon should be at least 1" } }
+    if s.num_iterations == 0 { fail BadSettings { reason: "num_iterations should be at least 1" } }
+    if !(s.gap >= 0.0) || !(s.secs > 0.0) { fail BadSettings { reason: "secs should be above 0 and gap not below" } }
+    if !(s.decay_base > 0.0) { fail BadSettings { reason: "decay_base should be above 0" } }
+    if s.hit_cost < 0.0 || s.opposing_play_penalty < 0.0 { fail BadSettings { reason: "hit_cost and opposing_play_penalty should not be negative" } }
+    let all = fields()
+    one_of(all, "objective", s.objective)?
+    one_of(all, "team_data", s.team_data)?
+    one_of(all, "opposing_play_group", s.opposing_play_group)?
+    one_of(all, "iteration_criteria", s.iteration_criteria)?
+    one_of(all, "solutions_file_player_type", s.solutions_file_player_type)?
+    for p in s.no_transfer_by_position { one_of(all, "no_transfer_by_position", p)? }
+    let _ = s.meetings()?
+    let _ = player_weeks("banned_next_gw", s.banned_next_gw, 1)?
+    let _ = player_weeks("locked_next_gw", s.locked_next_gw, 1)?
+    for pair in s.force_ft_state_lb { if pair.len() != 2 { fail BadSettings { reason: "force_ft_state_lb takes pairs: [[gameweek, transfers]]" } } }
+    for pair in s.force_ft_state_ub { if pair.len() != 2 { fail BadSettings { reason: "force_ft_state_ub takes pairs: [[gameweek, transfers]]" } } }
+    for pair in s.price_changes { if pair.len() != 2 { fail BadSettings { reason: "price_changes takes pairs: [[player, steps]]" } } }
+}
+
+priv fn one_of(all: Vec<Field>, key: str, value: str) fails { BadSettings } {
+    for f in all {
+        if f.key == key && !f.options.contains(value) { fail BadSettings { reason: "$key should be one of ${std.text.join(f.options, ", ")}, not $value" } }
+    }
+}
+
+/// What to do about starting players who meet.
+@derive(Copy, Eq, Show) pub enum Meetings { Allow, Forbid, Penalise }
+
+pub fn Settings.meetings(s: Settings) -> Meetings fails { BadSettings } {
+    if s.no_opposing_play.is_null() { return .Allow }
+    if s.no_opposing_play.as_bool() is .Some(on) { return if on { .Forbid } else { .Allow } }
+    if s.no_opposing_play.as_str() is .Some(text) {
+        if text == "penalty" { return .Penalise }
+    }
+    fail BadSettings { reason: "no_opposing_play should be true, false or \"penalty\"" }
+}
+
+/// Reads a list like `[100, [200, 32]]`: player 100 in gameweek `next`, player 200 in gameweek 32.
+pub fn player_weeks(key: str, list: Vec<std.json.Value>, next: u32) -> Vec<(u32, u32)> fails { BadSettings } {
+    let out: Vec<(u32, u32)> = []
+    for item in list {
+        if item.as_u64() is .Some(id) {
+            out.push((id.to_u32(), next))
+            continue
+        }
+        let id = item.at(0) ?? .Null
+        let gw = item.at(1) ?? .Null
+        let (.Some(id), .Some(gw)) = (id.as_u64(), gw.as_u64()) else { fail BadSettings { reason: "$key takes players and pairs: [100, [200, 32]]" } }
+        out.push((id.to_u32(), gw.to_u32()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// From the command line
+// ---------------------------------------------------------------------------
+
+/// `text` from the command line as the JSON of setting `key`. Takes JSON, Python-style lists with
+/// single quotes, `yes`/`no` and `on`/`off` for switches, and a bare value for a list of one.
+pub fn json_of(key: str, text: str) -> str fails { BadSettings } {
+    let found: Option<Field> = .None
+    for f in fields() { if f.key == key { found = .Some(f.clone()) } }
+    let .Some(f) = found else {
+        if retired(key) { return "null" }
+        fail BadSettings { reason: "unknown setting --$key" }
+    }
+    if text == "None" || text == "null" { return "null" }
+    if f.kind == "bool" || (key == "no_opposing_play" && text != "penalty") {
+        let on: view str = text.lower()
+        return match on {
+            "true" | "yes" | "on" | "1" => "true"
+            "false" | "no" | "off" | "0" => "false"
+            _ => fail BadSettings { reason: "--$key takes true or false" }
+        }
+    }
+    if f.is_text() { return std.json.encode(text) }
+    let list = f.is_list()
+    for t in [text.clone(), text.replace("'", "\"")] {
+        let value = std.json.Value.parse(t) catch { std.json.Bad { .. } => continue }
+        return if list && !value.is_array() { "[$t]" } else { t.clone() }
+    }
+    if list { return "[${std.json.encode(text)}]" }
+    fail BadSettings { reason: "--$key: cannot read $text" }
+}
+
+priv fn Field.is_text(f: Field) -> bool {
+    let kind: view str = f.kind
+    match kind {
+        "text" | "choice" | "source" | "json_text" => true
+        _ => false
+    }
+}
+
+priv fn Field.is_list(f: Field) -> bool {
+    let kind: view str = f.kind
+    match kind {
+        "weeks" | "players" | "player_weeks" | "positions" | "number_list" => true
+        _ => false
+    }
+}

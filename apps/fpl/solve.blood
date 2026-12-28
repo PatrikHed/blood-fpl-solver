@@ -1,0 +1,159 @@
+/// One solve from the settings to the saved results.
+namespace fpl_solver
+
+/// The settings from `data/user_settings.json` with `layers` on top.
+pub fn load_settings(layers: Vec<str>) -> fpl.Settings needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let all: Vec<str> = [text_at(USER_SETTINGS) ?? "{}"]
+    for l in layers { all.push(l.clone()) }
+    let (s, notes) = fpl.Settings.from_layers(all) catch { fpl.BadSettings { reason } => fail Stop { reason } }
+    for n in notes { std.sys.Stdio.eprintln("Note: $n") }
+    s
+}
+
+pub fn load_projections(source: str, league: fpl.League) -> fpl.Projections needs { std.sys.Fs } fails { Stop } {
+    if !is_plain_name(source) { fail Stop { reason: "$source is not the name of a file in data/" } }
+    let bytes = std.sys.Fs.read("$DATA/$source.csv") catch { _ =>
+        fail Stop { reason: "there is no data/$source.csv: import projections, or choose others with datasource" }
+    }
+    fpl.Projections.parse(bytes, league) catch { fpl.BadProjections { reason } => fail Stop { reason: "data/$source.csv: $reason" } }
+}
+
+/// The newest projection file, for when none is chosen.
+priv fn newest_source() -> str needs { std.sys.Fs } fails { Stop } {
+    let best = ""
+    let time = std.i64.MIN
+    for name in names_in(DATA, ".csv") {
+        let t = try { std.sys.Fs.stat("$DATA/$name.csv")?.modified.ns } catch { _ => continue }
+        if t > time {
+            time = t
+            best = name.clone()
+        }
+    }
+    if best == "" { fail Stop { reason: "there are no projections in data/ yet: import a CSV file first" } }
+    best
+}
+
+priv fn chosen_projections(s: fpl.Settings, league: fpl.League) -> (str, fpl.Projections) needs { std.sys.Fs } fails { Stop } {
+    let source = s.datasource.clone() ?? ""
+    if source == "" { source = newest_source()? }
+    if source != "mixed" {
+        let one = load_projections(source, league)?
+        return (move source, move one)
+    }
+    let parts: Vec<(fpl.Projections, f64)> = []
+    for name in s.data_weights.keys_view() {
+        let weight = s.data_weights.get(name) ?? 0.0
+        if weight > 0.0 { parts.push((load_projections(name, league)?, weight)) }
+    }
+    let mix = fpl.Projections.mix(parts, league) catch { fpl.BadProjections { reason } => fail Stop { reason: "data_weights: $reason" } }
+    let file = if s.export_data.ends_with(".csv") { s.export_data[0..s.export_data.len() - 4].clone() } else { s.export_data.clone() }
+    if file != "" {
+        if !is_plain_name(file) { fail Stop { reason: "export_data is not the name of a file" } }
+        save("$DATA/$file.csv", mix.to_csv())?
+    }
+    (move source, move mix)
+}
+
+pub fn load_team(s: fpl.Settings, league: fpl.League) -> fpl.Team needs { std.sys.Host } fails { Stop } {
+    if s.preseason { return fpl.Team.preseason() }
+    let kind: view str = s.team_data
+    let text = match kind {
+        "json" => text_at(TEAM) ?? fail Stop { reason: "there is no data/team.json: see data/getting_team_json.md, or set team_data to id" }
+        "json_string" => s.team_json.clone() ?? fail Stop { reason: "team_json is empty" }
+        _ => {
+            let .Some(id) = s.team_id else { fail Stop { reason: "team_id is not set: it is the number in the address of your Points page" } }
+            return team_by_id(league, id)?
+        }
+    }
+    std.json.decode<fpl.Team>(text) catch { std.json.Bad { field: name, expected, .. } =>
+        fail Stop { reason: "the team is not what my-team answers: ${name ?? "it"} should be ${fpl.in_words(expected)}" }
+    }
+}
+
+/// Everything the model needs.
+pub fn load_pool(mut s: fpl.Settings) -> (str, fpl.Pool) needs { std.sys.Host } fails { Stop } {
+    let game = league()?
+    let matches = fixtures()?
+    let team = load_team(s, game)?
+    team.reprice(game, s.price_changes)
+    let (source, data) = chosen_projections(s, game)?
+    for n in data.notes { std.sys.Stdio.eprintln("Note: $n") }
+    if team.on_wildcard() {
+        let next = s.override_next_gw ?? game.next_week() ?? 0
+        std.sys.Stdio.eprintln("Note: your wildcard is active in gameweek $next")
+        s.use_wc = [next]
+    }
+    let pool = fpl.Pool.build(game, matches, team, data, s) catch {
+        fpl.Unsolvable { reason } => fail Stop { reason }
+        fpl.BadSettings { reason } => fail Stop { reason }
+    }
+    for n in pool.notes { std.sys.Stdio.eprintln("Note: $n") }
+    (move source, move pool)
+}
+
+/// Finds the plans the settings ask for, and prints and saves them. `batch` marks the runs of a
+/// simulation.
+pub fn solve(move s: fpl.Settings, batch: Option<str>) -> fpl.Run needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let seed = std.sys.Clock.wall().ns.to_u64()
+    if s.randomized && s.randomization_seed is .None { s.randomization_seed = .Some(seed) }
+    let (source, pool) = load_pool(mut s)?
+    say(s, "Player pool: ${pool.players.len()} of ${pool.considered} players")
+    let planner = fpl.Planner.new(pool, s) catch {
+        fpl.Unsolvable { reason } => fail Stop { reason }
+        fpl.BadSettings { reason } => fail Stop { reason }
+    }
+    say(s, "Model: ${planner.var_count()} variables, ${planner.row_count()} constraints, gameweeks ${pool.weeks[0]} to ${pool.weeks[pool.weeks.len() - 1]}")
+    let run = fpl.Run { id: run_id(seed), created: std.time.format_civil(now(), "%Y-%m-%d %H:%M:%S"), source: move source, batch: batch.clone(), plans: [] }
+    while run.plans.len() < s.num_iterations.to_u64() {
+        let found = planner.next(pool, s) catch { fpl.Unsolvable { reason } => fail Stop { reason } }
+        let .Some(plan) = found else { break }
+        let state = if plan.proved { "optimal" } else { "not proved optimal, ${std.text.fmt_f64_fixed(plan.gap * 100.0, 2)}% gap" }
+        say(s, "Solution ${plan.number + 1}: score ${std.text.fmt_f64_fixed(plan.score, 2)} ($state, ${std.text.fmt_f64_fixed(plan.seconds, 1)} s)")
+        run.plans.push(plan)
+    }
+    if run.plans.is_empty() { fail Stop { reason: "no plan fits the settings. Too many players locked, chips forced or transfers forbidden?" } }
+    report(run, s)?
+    run
+}
+
+priv fn say(s: fpl.Settings, line: str) needs { std.sys.Stdio } { if s.verbose { std.sys.Stdio.eprintln(line) } }
+
+/// Five letters and digits.
+priv fn run_id(seed: u64) -> str {
+    let rng = std.rand.seeded(seed)
+    let alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+    let out = ""
+    for _ in 0..5 { out.push_byte(alphabet.byte(rng.next() % 32)) }
+    out
+}
+
+pub fn print(text: str) needs { std.sys.Stdio } fails { Stop } {
+    std.sys.Stdio.write_out(text) catch { _ => fail Stop { reason: "cannot write the results" } }
+}
+
+/// The name that the files of a run share.
+pub fn file_stem(run: fpl.Run) -> str { "${run.source}_${run.created.replace(" ", "_").replace(":", "-")}_${run.id}" }
+
+priv fn report(run: fpl.Run, s: fpl.Settings) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let stem = file_stem(run)
+    for p in run.plans {
+        if s.print_squads {
+            print("\n\nSolution ${p.number + 1}\n\n${p.summary()}")?
+            print("Total xPts over the horizon: ${std.text.fmt_f64_fixed(p.points, 2)}\n")?
+        }
+        save("$RESULTS/${stem}_${p.number}.csv", p.to_csv())?
+        if s.export_image { save("$IMAGES/${stem}_${p.number}.svg", p.to_svg())? }
+    }
+    save("$RESULTS/$stem.json", std.json.encode(run))?
+    if s.print_decay_metrics && !s.report_decay_base.is_empty() { print("\nDecay metrics\n${fpl.decay_metrics(run.plans, s.report_decay_base)}")? }
+    if s.print_transfer_chip_summary {
+        print("\n\nTransfer overview\n")?
+        for p in run.plans { print("\n${p.overview()}")? }
+    }
+    if s.print_result_table { print("\n\nResults\n${fpl.results(run.plans, s.hide_transfers)}\n")? }
+    let file = s.solutions_file.clone() ?? ""
+    if file == "" { return }
+    let text = text_at(file) ?? fpl.collection_header(s.save_squads)
+    for p in run.plans { text.push(p.collection_line(run, s)) }
+    save(file, text)?
+}

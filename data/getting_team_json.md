@@ -37,7 +37,9 @@ javascript:(async()=>{try{const me=await fetch("https://fantasy.premierleague.co
 
 You'll either see an alert saying the data was copied to your clipboard, or a popup box containing the JSON text (if clipboard access was blocked) — select all and copy it in that case.
 
-Paste the copied JSON into a new file at `data/team.json` in this repository, and save it. It should look like a large JSON object starting with `{"picks": [...`.
+Paste the copied JSON on the Team page of the web interface and press "Save and use". That is all.
+
+To do it by hand, paste it into a new file at `data/team.json` in this repository, and save it. It should look like a large JSON object starting with `{"picks": [...`.
 
 Set `"team_data": "json"` in `data/user_settings.json` and run the solver as normal.
 

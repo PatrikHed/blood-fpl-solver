@@ -1,16 +1,12 @@
-# Setting Explanations
+# Settings
 
-This file documents all configurable settings for the FPL solver. Settings are organized by complexity:
+Your settings go in `data/user_settings.json`, which the web interface also edits. The file only needs what differs from the defaults. `blood run fpl_solver.main -- settings` lists every setting with its default.
 
-- **[User-Friendly Settings](#user-friendly-settings)** – Essential options for most users (see `user_settings.json`)
-- **[Advanced Settings](#advanced-settings)** – Fine-tuning options (see `comprehensive_settings.json`)
-- **[Complete Reference](#complete-reference)** – Full alphabetical listing of all settings
+On the command line, `--name value` overrides the file for one run: `--horizon 5 --use_wc [20]`. `--config FILE` reads more settings from a JSON file.
 
----
+The names and defaults are those of [open-fpl-solver](https://github.com/solioanalytics/open-fpl-solver), so its settings files work here.
 
-## User-Friendly Settings
-
-These are the core settings most users will interact with. You'll find them in `user_settings.json`.
+## Common settings
 
 ### Planning Horizon
 - `horizon`: length of the planning horizon (number of gameweeks to optimize)
@@ -35,7 +31,7 @@ These are the core settings most users will interact with. You'll find them in `
   - Example: `"preseason": false`
 
 ### Player Pool Filtering
-- `xmin_lb`: drop players below this many expected minutes across the horizon
+- `xmin_lb`: drop players below this many expected minutes over all gameweeks in the projection file
   - Example: `"xmin_lb": 300` (drop players with under 300 expected minutes)
 - `ev_per_price_cutoff`: drop players below this percentile of expected value per price
   - Example: `"ev_per_price_cutoff": 30` (drop bottom 30%)
@@ -68,9 +64,7 @@ These are the core settings most users will interact with. You'll find them in `
 
 ---
 
-## Advanced Settings
-
-These settings provide fine-grained control over the optimization. Most users won't need to adjust these. See `comprehensive_settings.json` for default values.
+## All other settings
 
 ### Scoring & Objective Function
 - `ft_value`: value (in points) assigned to having one extra free transfer
@@ -190,28 +184,20 @@ These settings provide fine-grained control over the optimization. Most users wo
 
 ### Team Data Options
 - `team_json`: supply team JSON inline (requires `"team_data": "json_string"`)
-  - Can be run as: `uv run python solve.py --team_json '{"picks": [{...}]}'`
+  - Can be run as: `blood run --release fpl_solver.main -- solve --team_data json_string --team_json '{"picks": [{...}]}'`
   - Example: `"team_json": null`
 - `override_next_gw`: override the starting gameweek for planning horizon
   - Example: `"override_next_gw": null`
 
 ### Solver Behavior
-- `secs`: time limit for solver in seconds
+- `secs`: time limit in seconds for each solution. When it runs out you get the best plan found so far
   - Example: `"secs": 600` (10 minutes)
 - `gap`: relative optimality gap (0.0–1.0). Solver stops when within this gap of optimal. Set to 0 for proven optimality
   - Example: `"gap": 0` (solve to optimality)
-- `delete_tmp`: if `true`, delete temporary solver files after solving
-  - Example: `"delete_tmp": true`
-- `single_solve`: internal flag for single solve mode
-  - Example: `"single_solve": true`
-- `solver`: which solver to use (e.g., `"highs"`)
-  - Example: `"solver": "highs"`
 
 ### Output & Exports
-- `export_image`: if `true`, generate and export lineup visualizations
+- `export_image`: if `true`, save a timeline of each solution as SVG in `data/images/`
   - Example: `"export_image": false`
-- `solve_name`: name for the solve (used in output filenames)
-  - Example: `"solve_name": "regular"`
 - `print_result_table`: if `true`, print result table to console
   - Example: `"print_result_table": true`
 - `print_decay_metrics`: if `true`, print decay metric analysis to console
@@ -220,8 +206,6 @@ These settings provide fine-grained control over the optimization. Most users wo
   - Example: `"print_transfer_chip_summary": true`
 - `print_squads`: if `true`, print full lineup and bench for each gameweek
   - Example: `"print_squads": true`
-- `dataframe_format`: [tabulate](https://pypi.org/project/tabulate/) format for printing tables
-  - Examples: `"plain"`, `"rounded_grid"`, `"fancy_outline"`
 - `hide_transfers`: if `true`, hide transfer details in result table
   - Example: `"hide_transfers": false`
 - `solutions_file`: if provided (filepath ending in `.csv`), save all solutions to this file
@@ -232,98 +216,10 @@ These settings provide fine-grained control over the optimization. Most users wo
   - Example: `"solutions_file_player_type": "name"`
 
 ### Binary Files (Advanced)
-Used with `simulations.py` to model fixture uncertainty (e.g. postponed/rearranged fixtures). Covers `binary_file_weights`, `generate_binary_files`, and `binary_fixture_settings` — see [binary_fixtures.md](binary_fixtures.md) for full setup instructions and examples.
+Used with `simulate --use_binaries yes` to model fixture uncertainty (e.g. postponed/rearranged fixtures). Covers `binary_file_weights`, `generate_binary_files`, and `binary_fixture_settings` — see [binary_fixtures.md](binary_fixtures.md) for full setup instructions and examples.
 
----
+## Settings that do nothing here
 
-## Complete Reference
+`solver`, `single_solve`, `delete_tmp`, `solve_name`, `random_seed`, `presolve`, `dataframe_format` and `run_no` belong to the Python version. A file may still have them. The solver ignores them and says so.
 
-For a complete listing of all settings and their default values, see [`comprehensive_settings.json`](comprehensive_settings.json).
-| Setting | Type | User-Friendly? |
-|----------------|------|----------------|
-| [`allowed_chip_gws`](#chip-management) | dict | ❌ |
-| [`banned`](#player-constraints) | list | ✅ |
-| [`banned_fh`](#player-management-advanced) | list | ❌ |
-| [`banned_next_gw`](#player-management-advanced) | list | ❌ |
-| [`bench_weights`](#scoring--objective-function) | dict | ❌ |
-| [`binary_file_weights`](#binary-files-advanced) | dict | ❌ |
-| [`binary_fixture_settings`](#binary-files-advanced) | dict | ❌ |
-| [`booked_transfers`](#transfer--hit-management) | list | ❌ |
-| [`chip_limits`](#chip-management) | dict | ❌ |
-| [`data_weights`](#data-sources) | dict | ❌ |
-| [`datasource`](#data-source--team) | string | ✅ |
-| [`dataframe_format`](#output--exports) | string | ❌ |
-| [`decay_base`](#decay--valuation) | float | ✅ |
-| [`delete_tmp`](#solver-behavior) | bool | ❌ |
-| [`double_defense_pick`](#lineup-constraints) | bool | ❌ |
-| [`ev_per_price_cutoff`](#player-pool-filtering) | int | ✅ |
-| [`export_data`](#data-sources) | string | ❌ |
-| [`export_image`](#output--exports) | bool | ❌ |
-| [`force_ft_state_lb`](#transfer--hit-management) | list | ❌ |
-| [`force_ft_state_ub`](#transfer--hit-management) | list | ❌ |
-| [`forced_chip_gws`](#chip-management) | dict | ❌ |
-| [`ft_use_penalty`](#scoring--objective-function) | float | ❌ |
-| [`ft_value`](#scoring--objective-function) | float | ❌ |
-| [`ft_value_list`](#decay--valuation) | dict | ✅ |
-| [`future_transfer_limit`](#transfer--hit-management) | int | ❌ |
-| [`gap`](#solver-behavior) | float | ❌ |
-| [`generate_binary_files`](#binary-files-advanced) | bool | ❌ |
-| [`hide_transfers`](#output--exports) | bool | ❌ |
-| [`hit_cost`](#transfer--hit-management) | int | ❌ |
-| [`hit_limit`](#transfer--hit-management) | int/null | ❌ |
-| [`horizon`](#planning-horizon) | int | ✅ |
-| [`itb_loss_per_transfer`](#scoring--objective-function) | float | ❌ |
-| [`itb_value`](#scoring--objective-function) | float | ❌ |
-| [`iteration_criteria`](#solution-variants) | string | ❌ |
-| [`iteration_difference`](#solution-variants) | int | ❌ |
-| [`iteration_target`](#solution-variants) | list | ❌ |
-| [`keep`](#player-management-advanced) | list | ❌ |
-| [`keep_top_ev_percent`](#player-pool-filtering) | int | ✅ |
-| [`locked`](#player-constraints) | list | ✅ |
-| [`locked_fh`](#player-management-advanced) | list | ❌ |
-| [`locked_next_gw`](#player-management-advanced) | list | ❌ |
-| [`max_defenders_per_team`](#lineup-constraints) | int | ❌ |
-| [`no_chip_gws`](#chip-management) | list | ❌ |
-| [`no_future_transfer`](#transfer--hit-management) | bool | ❌ |
-| [`no_gk_rotation_after`](#lineup-constraints) | int/null | ❌ |
-| [`no_opposing_play`](#lineup-constraints) | bool/str | ❌ |
-| [`no_transfer_by_position`](#transfer--hit-management) | list | ❌ |
-| [`no_transfer_gws`](#transfer--hit-management) | list | ❌ |
-| [`no_transfer_last_gws`](#transfer-constraints) | int | ✅ |
-| [`no_trs_except_wc`](#transfer--hit-management) | bool | ❌ |
-| [`num_iterations`](#solution-variants) | int | ❌ |
-| [`num_transfers`](#transfer--hit-management) | int/null | ❌ |
-| [`only_booked_transfers`](#transfer--hit-management) | bool | ❌ |
-| [`opposing_play_group`](#lineup-constraints) | string | ❌ |
-| [`opposing_play_penalty`](#lineup-constraints) | float | ❌ |
-| [`override_next_gw`](#team-data-options) | int/null | ❌ |
-| [`pick_prices`](#player-management-advanced) | dict | ❌ |
-| [`preseason`](#data-source--team) | bool | ✅ |
-| [`price_changes`](#player-management-advanced) | list | ❌ |
-| [`print_decay_metrics`](#output--exports) | bool | ❌ |
-| [`print_result_table`](#output--exports) | bool | ❌ |
-| [`print_squads`](#output--exports) | bool | ❌ |
-| [`print_transfer_chip_summary`](#output--exports) | bool | ❌ |
-| [`randomization_seed`](#randomization) | int/null | ❌ |
-| [`randomization_strength`](#randomization) | float | ❌ |
-| [`randomized`](#randomization) | bool | ❌ |
-| [`report_decay_base`](#data-sources) | list | ❌ |
-| [`save_squads`](#output--exports) | bool | ❌ |
-| [`secs`](#solver-behavior) | int | ❌ |
-| [`single_solve`](#solver-behavior) | bool | ❌ |
-| [`solver`](#solver-behavior) | string | ❌ |
-| [`solutions_file`](#output--exports) | string | ❌ |
-| [`solutions_file_player_type`](#output--exports) | string | ❌ |
-| [`solve_name`](#output--exports) | string | ❌ |
-| [`team_data`](#data-source--team) | string | ✅ |
-| [`team_id`](#data-source--team) | int | ✅ |
-| [`team_json`](#team-data-options) | object | ❌ |
-| [`transfer_itb_buffer`](#transfer--hit-management) | float | ❌ |
-| [`use_bb`](#chips) | list | ✅ |
-| [`use_fh`](#chips) | list | ✅ |
-| [`use_tc`](#chips) | list | ✅ |
-| [`use_wc`](#chips) | list | ✅ |
-| [`vcap_weight`](#scoring--objective-function) | float | ❌ |
-| [`verbose`](#output) | bool | ✅ |
-| [`weekly_hit_limit`](#transfer--hit-management) | int | ❌ |
-| [`xmin_lb`](#player-pool-filtering) | int | ✅ |
+Any other name that is not a setting gives a warning in a file and an error on the command line.

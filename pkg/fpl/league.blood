@@ -1,0 +1,125 @@
+/// The game as the FPL API describes it: players, clubs, gameweeks and fixtures.
+namespace fpl
+
+/// The addresses the solver reads.
+pub const API: str = "https://fantasy.premierleague.com/api"
+
+/// The last gameweek of a season.
+pub const LAST_WEEK: u32 = 38
+
+/// A player's place in the squad.
+@derive(std.Json, Copy, Eq, Show) pub enum Position { G, D, M, F }
+
+/// How many players of a position a squad holds and a line-up fields.
+@derive(Copy) pub struct Quota {
+    pub squad: u64
+    pub least: u64
+    pub most: u64
+}
+
+pub const POSITIONS: [Position; 4] = [.G, .D, .M, .F]
+
+pub fn Position.letter(p: Position) -> str {
+    match p {
+        .G => "G"
+        .D => "D"
+        .M => "M"
+        .F => "F"
+    }
+}
+
+/// The API's name for the position, as in the exported files.
+pub fn Position.code(p: Position) -> str {
+    match p {
+        .G => "GKP"
+        .D => "DEF"
+        .M => "MID"
+        .F => "FWD"
+    }
+}
+
+/// 0 for goalkeepers to 3 for forwards.
+pub fn Position.rank(p: Position) -> u64 {
+    match p {
+        .G => 0
+        .D => 1
+        .M => 2
+        .F => 3
+    }
+}
+
+/// Whether the player keeps goal or defends.
+pub fn Position.defends(p: Position) -> bool { p == .G || p == .D }
+
+pub fn Position.quota(p: Position) -> Quota {
+    match p {
+        .G => Quota { squad: 2, least: 1, most: 1 }
+        .D => Quota { squad: 5, least: 3, most: 5 }
+        .M => Quota { squad: 5, least: 2, most: 5 }
+        .F => Quota { squad: 3, least: 1, most: 3 }
+    }
+}
+
+/// A player. Prices are in steps of 0.1.
+@derive(std.Json) pub struct Element {
+    pub id: u32
+    pub web_name: str
+    pub first_name: str = ""
+    pub second_name: str = ""
+    pub element_type: u32
+    pub team: u32
+    pub now_cost: i64
+    pub cost_change_start: i64 = 0
+}
+
+/// None for entries that are not players, such as the managers of 2024/25.
+pub fn Element.position(e: Element) -> Option<Position> {
+    match e.element_type {
+        1 => .Some(.G)
+        2 => .Some(.D)
+        3 => .Some(.M)
+        4 => .Some(.F)
+        _ => .None
+    }
+}
+
+@derive(std.Json) pub struct Club {
+    pub id: u32
+    pub name: str
+    pub short_name: str
+}
+
+@derive(std.Json) pub struct Event {
+    pub id: u32
+    pub is_next: bool = false
+}
+
+@derive(std.Json) pub struct Fixture {
+    /// None for a match that has no date yet.
+    pub event: Option<u32> = .None
+    pub team_h: u32
+    pub team_a: u32
+}
+
+/// What `bootstrap-static` answers.
+@derive(std.Json) pub struct League {
+    pub elements: Vec<Element>
+    pub teams: Vec<Club>
+    pub events: Vec<Event>
+}
+
+/// The gameweek whose deadline is next. None after the season.
+pub fn League.next_week(l: League) -> Option<u32> {
+    for e in l.events { if e.is_next { return .Some(e.id) } }
+    .None
+}
+
+pub fn League.club(l: League, id: u32) -> Option<view Club> {
+    for t in l.teams { if t.id == id { return .Some(t) } }
+    .None
+}
+
+pub fn League.element(l: League, id: u32) -> Option<view Element> {
+    for e in l.elements { if e.id == id { return .Some(e) } }
+    .None
+}

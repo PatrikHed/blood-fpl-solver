@@ -1,0 +1,17 @@
+namespace fpl_solver
+
+test "only the page itself may use the API" {
+    assert is_ours(.Some("localhost:8080"), .None)
+    assert is_ours(.Some("127.0.0.1:8080"), .Some("http://127.0.0.1:8080"))
+    assert !is_ours(.None, .None)
+    assert !is_ours(.Some("evil.example:8080"), .None)
+    assert !is_ours(.Some("localhost.evil.example"), .None)
+    assert !is_ours(.Some("localhost:8080"), .Some("https://evil.example"))
+    assert !is_ours(.Some("localhost:8080"), .Some("http://localhost:3000"))
+    assert !is_ours(.Some("localhost:8080"), .Some("null"))
+}
+
+test "names of files stay in their folder" {
+    for good in ["solio", "my numbers", "GW18 (late)", "a.b"] { assert is_plain_name(good) }
+    for bad in ["", "..", ".hidden", "a/b", "a\\b", "c:d", "line\nbreak"] { assert !is_plain_name(bad) }
+}

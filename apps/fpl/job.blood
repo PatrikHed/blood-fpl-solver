@@ -1,0 +1,95 @@
+/// The solve or simulation that the web interface has started. There is one at a time, in a
+/// process of its own, so that the server keeps answering and a solve can be stopped.
+namespace fpl_solver
+
+priv const LOG: str = ".cache/job.log"
+
+pub struct Job {
+    child: Option<std.sys.IoChild> = .None
+    kind: str = ""
+    started_ns: i64 = 0
+    ended_ns: i64 = 0
+    stopped: bool = false
+    failed: bool = false
+}
+
+@derive(std.Json) pub struct JobStatus {
+    /// `idle`, `running`, `done`, `failed` or `stopped`.
+    pub state: str
+    /// `solve` or `simulate`.
+    pub kind: str
+    pub seconds: f64
+    pub log: str
+}
+
+/// Starts this program again with `args`. False when something is running already.
+pub fn Job.start(mut j: Job, args: Vec<str>) -> bool needs { std.sys.Host } fails { Stop } {
+    j.poll()
+    if j.child is .Some(_) { return false }
+    save(LOG, "")?
+    let me = std.sys.Process.self_path() catch { _ => fail Stop { reason: "cannot find the program to start again" } }
+    let c = std.sys.command(me)
+    for a in args { std.sys.arg(mut c, a) }
+    let o = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: LOG }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(c, o) catch { _ => fail Stop { reason: "cannot start the solver" } }
+    let old = move j.child
+    j.child = .Some(move child)
+    if move old is .Some(ended) { ended.abort() }
+    j.kind = args[0].clone()
+    j.started_ns = std.sys.Clock.wall().ns
+    j.stopped = false
+    j.failed = false
+    true
+}
+
+/// Notices when the process has ended.
+pub fn Job.poll(mut j: Job) needs { std.sys.Host } {
+    let exit: std.sys.Exit = match move j.child {
+        .Some(child) => {
+            let ended = child.try_wait() catch { _ => .Some(.Unknown) }
+            let .Some(e) = ended else {
+                j.child = .Some(move child)
+                return
+            }
+            child.abort()
+            j.child = .None
+            e
+        }
+        .None => {
+            j.child = .None
+            return
+        }
+    }
+    j.ended_ns = std.sys.Clock.wall().ns
+    j.failed = exit != .Code { code: 0 }
+}
+
+/// Asks the process to end. A simulation takes its solves along.
+pub fn Job.stop(mut j: Job) needs { std.sys.Host } {
+    j.poll()
+    if j.child is .Some(child) {
+        j.stopped = true
+        std.sys.Process.kill(child.pid().to_u64(), 15) catch { _ => () }
+    }
+}
+
+/// Ends the process and the job itself. A simulation gets a moment to end its solves.
+pub fn Job.end(move j: Job) needs { std.sys.Host } {
+    if move j.child is .Some(child) {
+        std.sys.Process.kill(child.pid().to_u64(), 15) catch { _ => () }
+        let _ = child.wait_within(2_000_000_000) catch { _ => .None }
+        child.abort()
+    }
+}
+
+pub fn Job.status(mut j: Job) -> JobStatus needs { std.sys.Host } {
+    j.poll()
+    let running = j.child is .Some(_)
+    let end = if running { std.sys.Clock.wall().ns } else { j.ended_ns }
+    JobStatus {
+        state: if running { "running" } else if j.kind == "" { "idle" } else if j.stopped { "stopped" } else if j.failed { "failed" } else { "done" },
+        kind: j.kind.clone(),
+        seconds: (end - j.started_ns).to_f64() / 1e9,
+        log: if j.kind == "" { "" } else { text_at(LOG) ?? "" },
+    }
+}

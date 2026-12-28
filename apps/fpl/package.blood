@@ -1,0 +1,10 @@
+/// The program: command line, FPL API client and web interface.
+Package {
+    name: "fpl-solver"
+    version: "0.1.0"
+    entry: "fpl_solver.main"
+    deps: [
+        Dep { name: "fpl", caps: [.Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

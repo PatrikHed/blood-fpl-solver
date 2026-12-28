@@ -1,6 +1,6 @@
 ## Binary Files
 
-This file contains instructions for generating binary files for when there are fixture uncertainties, for use with `simulations.py`.
+This file contains instructions for generating binary files for when there are fixture uncertainties, for use with `simulate`.
 
 ### Instructions
 
@@ -14,7 +14,7 @@ This file contains instructions for generating binary files for when there are f
 
     **(c) generate_binary_files** - Set this to `true` if you want to generate the binary files. This is only a setting because if you run multiple sets of simulations, there is sometimes no need to regenerate the files, so this setting can just be set to `false`.
 
-3. Run `simulations.py` and when it asks whether you want to use binaries, respond with `y`.
+3. Set `datasource` to `original` and run `simulate --use_binaries yes`, or tick "Draw from the fixture files" on the Simulations page.
 
 ### Example JSON Settings
 

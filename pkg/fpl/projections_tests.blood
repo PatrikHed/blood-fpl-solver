@@ -1,0 +1,76 @@
+namespace fpl
+
+priv fn small_league() -> League {
+    League {
+        elements: [
+            Element { id: 1, web_name: "Raya", first_name: "David", second_name: "Raya Martín", element_type: 1, team: 1, now_cost: 62 },
+            Element { id: 2, web_name: "Ødegaard", first_name: "Martin", second_name: "Ødegaard", element_type: 3, team: 1, now_cost: 80 },
+            Element { id: 3, web_name: "Welbeck", first_name: "Danny", second_name: "Welbeck", element_type: 4, team: 2, now_cost: 65 },
+        ],
+        teams: [Club { id: 1, name: "Arsenal", short_name: "ARS" }, Club { id: 2, name: "Brighton", short_name: "BHA" }],
+        events: [Event { id: 18, is_next: true }],
+    }
+}
+
+priv fn problem(text: str) -> str {
+    try {
+        let _ = Projections.parse(text, small_league())?
+        ""
+    } catch { BadProjections { reason } => reason }
+}
+
+test "a review file" {
+    let text = "Pos,ID,Name,BV,Team,19_Pts,18_Pts,18_xMins,19_xMins\nG,1,Raya,6.2,Arsenal,4.5,4,90,80\nMID,2,\"Ø, M\",8,Arsenal,,5,70,\n"
+    let p = Projections.parse(text, small_league())?
+    assert p.weeks == [18, 19]
+    assert p.players[0].points == [4.0, 4.5] && p.players[0].minutes == [90.0, 80.0]
+    assert p.players[1].name == "Ø, M" && p.players[1].position == "M" && p.players[1].points == [5.0, 0.0]
+}
+
+test "decimal commas and a byte order mark" {
+    let p = Projections.parse("\u{feff}ID;18_Pts;18_xMins\r\n1;4,25;90\r\n", small_league())?
+    assert p.players[0].points == [4.25]
+}
+
+test "a file that is something else says what it lacks" {
+    assert problem("a,b\n1,2\n").contains("ID")
+    assert problem("ID,b\n1,2\n").contains("18_Pts")
+    assert problem("ID,18_Pts\n1,2\n").contains("18_xMins")
+    assert problem("").contains("no columns")
+}
+
+test "Mikkel's names are matched within the club and position" {
+    let text = "No.,Player,Team,Position,Price,Weighted minutes,BCV,18,19\n1,Martin Odegaard,ARS,M,8,85, 5.1 , 5.67 ,-\n2,D. Welbeck,BRI,F,6.5,70,(0.3),4,4.1\n3,Gone,ARS,F,5,0,(1),2,2\n4,Nobody,XXX,F,5,0,1,2,2\n"
+    let p = Projections.parse(text, small_league())?
+    assert p.format == .Mikkel && p.weeks == [18, 19] && p.players.len() == 3
+    assert p.players[1].points == [5.67, 0.0] && p.players[1].minutes == [85.0, 85.0]
+    assert p.players[2].points == [4.0, 4.1]
+    assert !p.players[0].covered && p.players[0].points == [0.0, 0.0]
+    assert p.notes.len() == 1 && p.notes[0].contains("Nobody")
+}
+
+test "a mix weighs the sources that cover a player" {
+    let a = Projections.parse("ID,18_Pts,18_xMins\n1,4,90\n2,6,80\n", small_league())?
+    let b = Projections.parse("ID,18_Pts,18_xMins,19_Pts,19_xMins\n1,8,60,5,90\n2,,,,\n", small_league())?
+    let m = Projections.mix([(move a, 1.0), (move b, 3.0)], small_league())?
+    assert m.weeks == [18, 19] && m.players.len() == 3
+    assert m.players[0].points == [7.0, 5.0] && m.players[0].minutes == [67.5, 90.0]
+    assert m.players[1].points == [6.0, 0.0]
+    assert m.players[2].id == 3 && m.players[2].points == [0.0, 0.0]
+}
+
+test "a moved match takes its points along" {
+    let p = Projections.parse("ID,Team,18_Pts,18_xMins,19_Pts,19_xMins\n1,Arsenal,4,90,3,80\n3,Brighton,5,90,2,90\n", small_league())?
+    let changes: Map<str, Vec<(u32, Option<u32>)>> = Map.new()
+    changes.insert("Arsenal", [(18, .Some(19))])
+    changes.insert("Brighton", [(19, .None)])
+    p.move_fixtures(changes)
+    assert p.players[0].points == [0.0, 7.0] && p.players[0].minutes == [0.0, 80.0]
+    assert p.players[1].points == [5.0, 0.0]
+}
+
+test "written projections are read back" {
+    let p = Projections.parse("ID,Name,Pos,Team,BV,18_Pts,18_xMins\n1,\"a \"\"b\"\", c\",G,Arsenal,6.2,4.256,90\n", small_league())?
+    let q = Projections.parse(p.to_csv(), small_league())?
+    assert q.players[0].name == "a \"b\", c" && q.players[0].price == 6.2 && q.players[0].points == [4.26]
+}

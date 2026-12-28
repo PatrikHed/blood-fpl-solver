@@ -1,0 +1,366 @@
+/// Projected points and minutes, read from the CSV files that Solio, FPL Review and Mikkel export.
+namespace fpl
+
+/// Where a projection file comes from.
+@derive(Copy, Eq, Show) pub enum Format { Review, Mikkel }
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Review => "Solio / FPL Review"
+        .Mikkel => "Mikkel"
+    }
+}
+
+/// What a source expects of a player in each of `Projections.weeks`.
+pub struct Projection {
+    pub id: u32
+    pub name: str
+    pub club: str
+    pub position: str
+    pub price: f64
+    pub points: Vec<f64>
+    pub minutes: Vec<f64>
+    /// False for a player the source says nothing about.
+    pub covered: bool = true
+}
+
+pub struct Projections {
+    pub format: Format
+    /// Gameweeks, rising.
+    pub weeks: Vec<u32>
+    pub players: Vec<Projection>
+    /// What was odd about the file.
+    pub notes: Vec<str> = []
+}
+
+/// Why a file cannot be used, in words for the user.
+@derive(Show) pub struct BadProjections { pub reason: str }
+
+/// The place of gameweek `gw` in every player's lists.
+pub fn Projections.week(p: Projections, gw: u32) -> Option<u64> { p.weeks.find_index { w => w == gw } }
+
+priv struct Sheet {
+    header: Vec<str>
+    rows: Vec<Vec<str>>
+    /// Whether numbers may have a decimal comma.
+    comma: bool
+}
+
+/// Reads a projection file. `league` supplies what the file leaves out.
+pub fn Projections.parse(data: [u8], league: League) -> Projections fails { BadProjections } {
+    let sheet = Sheet.parse(data)?
+    if sheet.column("BCV") is .Some(_) && sheet.column("Weighted minutes") is .Some(_) && sheet.column("Player") is .Some(_) {
+        return mikkel(sheet, league)?
+    }
+    review(sheet)?
+}
+
+priv fn Sheet.parse(data: [u8]) -> Sheet fails { BadProjections } {
+    let start = csv.bom_len(data)
+    let semicolons: u64 = 0
+    let commas: u64 = 0
+    for i in start..data.len() {
+        if data[i] == '\n' { break }
+        if data[i] == ';' { semicolons += 1 }
+        if data[i] == ',' { commas += 1 }
+    }
+    let o = csv.Options { delimiter: if semicolons > commas { ';' } else { ',' } }
+    let cursor = csv.Cursor.new(start, 1)
+    let record = csv.OwnedRecord.new()
+    let sheet = Sheet { header: [], rows: [], comma: semicolons > commas }
+    loop {
+        let row: Vec<str> = []
+        let more = try {
+            if cursor.next_record(data, o, mut record)? is .Some(_) {
+                for i in 0..record.len() { row.push(text_of(record.field(i))) }
+                true
+            } else { false }
+        } catch { _ => fail BadProjections { reason: "line ${sheet.rows.len() + 2} is not proper CSV" } }
+        if !more { break }
+        if sheet.header.is_empty() { sheet.header = move row } else if row.len() > 1 { sheet.rows.push(move row) }
+    }
+    if sheet.header.len() < 2 { fail BadProjections { reason: "the file has no columns" } }
+    sheet
+}
+
+priv fn text_of(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => std.text.from_windows_1252(bytes) }
+    text.trim()
+}
+
+priv fn Sheet.column(s: Sheet, name: str) -> Option<u64> { s.header.find_index { h => h.eq_ignore_ascii_case(name) } }
+
+priv fn Sheet.need(s: Sheet, name: str) -> u64 fails { BadProjections } {
+    let .Some(i) = s.column(name) else { fail BadProjections { reason: "the file has no $name column" } }
+    i
+}
+
+/// The text of a cell, empty where the row or the column is missing.
+priv fn cell(row: Vec<str>, column: Option<u64>) -> str {
+    let .Some(i) = column else { return "" }
+    if i < row.len() { row[i].clone() } else { "" }
+}
+
+/// The number in a cell. None when it holds something else.
+priv fn Sheet.number(s: Sheet, text: str) -> Option<f64> {
+    let t = if s.comma { text.replace(",", ".") } else { text.clone() }
+    let x = std.num.parse_f64(t) catch { _ => return .None }
+    if x.is_nan() || x.abs() > 1e9 { .None } else { .Some(x) }
+}
+
+/// Columns named `N_Pts`, with the `N_xMins` that belong to them.
+priv fn review(s: Sheet) -> Projections fails { BadProjections } {
+    let id = s.need("ID")?
+    let weeks: Vec<u32> = []
+    for h in s.header {
+        let stem = h.strip_suffix("_Pts") catch { NotFound => continue }
+        let gw = std.num.parse_u64(stem) catch { _ => continue }
+        if gw < 1000 && !weeks.contains(gw.to_u32()) { weeks.push(gw.to_u32()) }
+    }
+    if weeks.is_empty() { fail BadProjections { reason: "the file has no columns like 18_Pts" } }
+    weeks.sort()
+    let points: Vec<Option<u64>> = [s.column("${w}_Pts") for w in weeks]
+    let minutes: Vec<Option<u64>> = []
+    for w in weeks { minutes.push(.Some(s.need("${w}_xMins")?)) }
+    let out = Projections { format: .Review, weeks: move weeks, players: [] }
+    let seen: Set<u32> = Set.new()
+    for row in s.rows {
+        let .Some(n) = s.number(cell(row, .Some(id))) else { continue }
+        if n < 1.0 || !seen.insert(n.to_u32()) { continue }
+        out.players.push(Projection {
+            id: n.to_u32(),
+            name: cell(row, s.column("Name")),
+            club: cell(row, s.column("Team")),
+            position: letter_of(cell(row, s.column("Pos"))),
+            price: s.number(cell(row, s.column("BV"))) ?? s.number(cell(row, s.column("Value"))) ?? 0.0,
+            points: [s.number(cell(row, c)) ?? 0.0 for c in points],
+            minutes: [s.number(cell(row, c)) ?? 0.0 for c in minutes],
+            covered: s.number(cell(row, points[0])) is .Some(_),
+        })
+    }
+    out
+}
+
+/// Any source's name of a position as one letter.
+priv fn letter_of(code: str) -> str {
+    let c: view str = code
+    match c {
+        "GKP" | "GK" | "G" => "G"
+        "DEF" | "D" => "D"
+        "MID" | "M" => "M"
+        "FWD" | "F" => "F"
+        _ => ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mikkel's sheet, which has names instead of IDs
+// ---------------------------------------------------------------------------
+
+priv struct Candidate {
+    element: u64
+    club: str
+    position: str
+    names: Vec<str>
+}
+
+/// Mikkel's own abbreviations.
+priv fn abbreviation(short_name: str) -> str {
+    let s: view str = short_name
+    match s {
+        "BHA" => "BRI"
+        "CRY" => "CPL"
+        "NFO" => "NOT"
+        "WHU" => "WHM"
+        _ => short_name.clone()
+    }
+}
+
+@derive(Copy) priv struct Match {
+    row: u64
+    element: u64
+    score: u64
+}
+
+priv fn mikkel(s: Sheet, league: League) -> Projections fails { BadProjections } {
+    let player = s.need("Player")?
+    let number = s.need("No.")?
+    let bcv = s.need("BCV")?
+    let club = s.need("Team")?
+    let position = s.need("Position")?
+    let minutes = s.need("Weighted minutes")?
+    let columns: Vec<(u32, u64)> = []
+    for i in 0..s.header.len() {
+        let gw = std.num.parse_u64(s.header[i]) catch { _ => continue }
+        if gw >= 1 && gw <= LAST_WEEK.to_u64() { columns.push((gw.to_u32(), i)) }
+    }
+    if columns.is_empty() { fail BadProjections { reason: "the file has no gameweek columns" } }
+    columns.sort_by { a, b => a.0.cmp(b.0) }
+
+    let candidates: Vec<Candidate> = []
+    for i in 0..league.elements.len() {
+        let e: view Element = league.elements[i]
+        let (.Some(p), .Some(t)) = (e.position(), league.club(e.team)) else { continue }
+        candidates.push(Candidate {
+            element: i,
+            club: abbreviation(t.short_name),
+            position: p.letter(),
+            names: [fold(e.web_name), fold("${e.first_name} ${e.second_name}")],
+        })
+    }
+    let out = Projections { format: .Mikkel, weeks: [c.0 for c in columns], players: [] }
+    let matches: Vec<Match> = []
+    for i in 0..s.rows.len() {
+        let row: view Vec<str> = s.rows[i]
+        let name = cell(row, .Some(player))
+        let code = cell(row, .Some(club))
+        // Negative numbers are in parentheses. -1 marks a player who left.
+        let value = s.number(cell(row, .Some(bcv)).replace("(", "-").replace(")", "")) ?? -1.0
+        if value == -1.0 || name == "" || name == "0" || code == "" || cell(row, .Some(number)) == "" { continue }
+        let wanted = fold(name)
+        let letter = letter_of(cell(row, .Some(position)))
+        let best: Option<Match> = .None
+        for c in candidates {
+            if c.club != code || c.position != letter { continue }
+            let score = std.num.max(likeness(wanted, c.names[0]), likeness(wanted, c.names[1]))
+            if best is .Some(b) && b.score >= score { continue }
+            best = .Some(Match { row: i, element: c.element, score })
+        }
+        let .Some(b) = best else {
+            out.notes.push("$name ($code) matches nobody in the game")
+            continue
+        }
+        matches.push(b)
+    }
+    // Two names for one player: the closer one counts.
+    let by_element: Map<u64, Match> = Map.new()
+    for m in matches {
+        if by_element.lookup(m.element) is .Some(old) {
+            let worse = if old.score >= m.score { m } else { old }
+            let name = cell(s.rows[worse.row], .Some(player))
+            out.notes.push("$name was left out: ${league.elements[m.element].web_name} fits another name better")
+            if old.score >= m.score { continue }
+        }
+        by_element.insert(m.element, m)
+    }
+    for i in 0..league.elements.len() {
+        let e: view Element = league.elements[i]
+        let .Some(p) = e.position() else { continue }
+        let found = by_element.lookup(i)
+        // Goalkeepers and defenders have points for a whole match in this sheet.
+        let time = if p.defends() { 90.0 } else if found is .Some(m) { s.number(cell(s.rows[m.row], .Some(minutes))) ?? 0.0 } else { 0.0 }
+        let points: Vec<f64> = []
+        for c in columns { points.push(if found is .Some(m) { s.number(cell(s.rows[m.row], .Some(c.1))) ?? 0.0 } else { 0.0 }) }
+        out.players.push(Projection { minutes: [time for _ in columns], points: move points, covered: found is .Some(_), ..blank(league, e, p, 0) })
+    }
+    out
+}
+
+/// Nothing expected of `e` in any of `weeks` gameweeks.
+priv fn blank(league: League, e: Element, p: Position, weeks: u64) -> Projection {
+    Projection {
+        id: e.id,
+        name: e.web_name.clone(),
+        club: if league.club(e.team) is .Some(t) { t.name.clone() } else { "" },
+        position: p.letter(),
+        price: e.now_cost.to_f64() / 10.0,
+        points: [0.0 for _ in 0..weeks],
+        minutes: [0.0 for _ in 0..weeks],
+        covered: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixing and changing
+// ---------------------------------------------------------------------------
+
+@derive(Copy) priv struct Share {
+    points: f64 = 0.0
+    minutes: f64 = 0.0
+    weight: f64 = 0.0
+}
+
+/// The weighted average of several sources. A source only counts for the players and gameweeks it
+/// covers. Players nobody covers get nothing.
+pub fn Projections.mix(sources: Vec<(Projections, f64)>, league: League) -> Projections fails { BadProjections } {
+    let weeks: Vec<u32> = []
+    for s in sources { if s.1 > 0.0 { for w in s.0.weeks { if !weeks.contains(w) { weeks.push(w) } } } }
+    if weeks.is_empty() { fail BadProjections { reason: "no projections have a weight above 0" } }
+    weeks.sort()
+    let out = Projections { format: .Review, weeks: move weeks, players: [] }
+    let shares: Vec<Vec<Share>> = []
+    let place: Map<u32, u64> = Map.new()
+    for s in sources {
+        if s.1 <= 0.0 { continue }
+        let at = [out.week(w) ?? 0 for w in s.0.weeks]
+        for p in s.0.players {
+            if !p.covered { continue }
+            let i = place.get(p.id) ?? out.players.len()
+            if i == out.players.len() {
+                place.insert(p.id, i)
+                shares.push([Share {} for _ in out.weeks])
+                out.players.push(Projection { id: p.id, name: p.name.clone(), club: p.club.clone(), position: p.position.clone(), price: p.price, points: [], minutes: [] })
+            }
+            for j in 0..at.len() {
+                let old = shares[i][at[j]]
+                shares[i][at[j]] = Share {
+                    points: old.points + s.1 * p.points[j],
+                    minutes: old.minutes + s.1 * p.minutes[j].floor(),
+                    weight: old.weight + s.1,
+                }
+            }
+        }
+    }
+    for i in 0..shares.len() {
+        out.players[i].points = [if s.weight > 0.0 { s.points / s.weight } else { 0.0 } for s in shares[i]]
+        out.players[i].minutes = [if s.weight > 0.0 { s.minutes / s.weight } else { 0.0 } for s in shares[i]]
+    }
+    for e in league.elements {
+        let .Some(p) = e.position() else { continue }
+        if !place.contains(e.id) { out.players.push(blank(league, e, p, out.weeks.len())) }
+    }
+    out
+}
+
+/// Moves the matches of clubs between gameweeks. `changes` maps a club to pairs of a gameweek and
+/// the one its points go to, or None when the match is not played at all.
+pub fn Projections.move_fixtures(mut p: Projections, changes: Map<str, Vec<(u32, Option<u32>)>>) {
+    for i in 0..p.players.len() {
+        let .Some(list) = changes.get_view(p.players[i].club) else { continue }
+        for change in list[..] {
+            let .Some(from) = p.week(change.0) else { continue }
+            if change.1 is .Some(gw) {
+                let .Some(to) = p.week(gw) else { continue }
+                p.players[i].points[to] += p.players[i].points[from]
+            }
+            p.players[i].points[from] = 0.0
+            p.players[i].minutes[from] = 0.0
+        }
+    }
+}
+
+/// The projections as a CSV file that `parse` reads back.
+pub fn Projections.to_csv(p: Projections) -> str {
+    let out = std.bytes.Bytes.new()
+    let o = csv.Options {}
+    out.push_str("ID,Name,Pos,Team,Value")
+    for w in p.weeks { out.push_str(",${w}_xMins,${w}_Pts") }
+    out.push_byte('\n')
+    for x in p.players {
+        for text in ["${x.id}", x.name.clone(), x.position.clone(), x.club.clone()] {
+            csv.write_field(mut out, text, o)
+            out.push_byte(',')
+        }
+        out.push_str(decimals(x.price, 1))
+        for i in 0..p.weeks.len() { out.push_str(",${decimals(x.minutes[i], 2)},${decimals(x.points[i], 2)}") }
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `x` with at most `places` decimals.
+pub fn decimals(x: f64, places: u8) -> str {
+    let out = ""
+    out.push_f64_trimmed(if x.abs() < 1e-9 { 0.0 } else { x }, places)
+    out
+}

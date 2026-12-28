@@ -1,0 +1,66 @@
+namespace fpl
+
+priv fn settings_of(text: str) -> Settings fails { BadSettings } { Settings.from_layers([text.clone()])?.0 }
+
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = Settings.from_layers([text.clone()])?
+        ""
+    } catch { BadSettings { reason } => reason }
+}
+
+test "the settings are the defaults of open-fpl-solver when nothing is given" {
+    let s = settings_of("{}")?
+    assert s.horizon == 8 && s.decay_base == 0.9 && s.weekly_hit_limit == .Some(0)
+    assert s.ft_value_list.two == .Some(2.0) && s.ft_value_list.one == .None
+    assert s.bench_weights.first == 0.21
+}
+
+test "later layers win and null switches a limit off" {
+    let (s, notes) = Settings.from_layers([r#"{"horizon": 5, "weekly_hit_limit": 1}"#, r#"{"weekly_hit_limit": null}"#])?
+    assert s.horizon == 5 && s.weekly_hit_limit == .None && notes.is_empty()
+}
+
+test "a given table replaces the whole default table" {
+    let s = settings_of(r#"{"ft_value_list": {"2": 3}}"#)?
+    assert s.ft_value_list.two == .Some(3.0) && s.ft_value_list.three == .None
+}
+
+test "keys that do nothing are pointed out" {
+    let (_, notes) = Settings.from_layers([r#"{"solver": "highs", "horizn": 3}"#])?
+    assert notes.len() == 2
+    assert notes[0].contains("solver") && notes[1] == "horizn is not a setting"
+}
+
+test "mistakes name the setting" {
+    assert refusal(r#"{"horizon": "ten"}"#).contains("horizon")
+    assert refusal(r#"{"team_data": "file"}"#).contains("team_data")
+    assert refusal(r#"{"no_opposing_play": "maybe"}"#).contains("no_opposing_play")
+    assert refusal(r#"{"banned_next_gw": [[1]]}"#).contains("banned_next_gw")
+    assert refusal("[1]").contains("not a JSON object")
+}
+
+test "every setting is in the form and every form field is a setting" {
+    let defaults = std.json.decode<Map<str, std.json.Value>>(std.json.encode(settings_of("{}")?))?
+    let keys = [f.key.clone() for f in fields()]
+    for k in defaults.keys_view() { assert keys.contains(k) }
+    for k in keys { assert defaults.contains(k) }
+}
+
+test "command line values" {
+    assert json_of("horizon", "5")? == "5"
+    assert json_of("verbose", "off")? == "false"
+    assert json_of("use_wc", "19")? == "[19]"
+    assert json_of("use_wc", "[19, 20]")? == "[19, 20]"
+    assert json_of("booked_transfers", "[{'gw': 5, 'transfer_in': 427}]")? == r#"[{"gw": 5, "transfer_in": 427}]"#
+    assert json_of("no_transfer_by_position", "['G','D']")? == r#"["G","D"]"#
+    assert json_of("datasource", "2024")? == "\"2024\""
+    assert json_of("weekly_hit_limit", "None")? == "null"
+    assert json_of("no_opposing_play", "penalty")? == "\"penalty\""
+}
+
+test "players for one gameweek" {
+    let s = settings_of(r#"{"locked_next_gw": [100, [200, 32]]}"#)?
+    let got = player_weeks("locked_next_gw", s.locked_next_gw, 18)?
+    assert got.len() == 2 && got[0] == (100, 18) && got[1] == (200, 32)
+}

@@ -1,0 +1,216 @@
+/// The players worth considering, with everything the model needs to know about them.
+namespace fpl
+
+pub struct Player {
+    pub id: u32
+    pub name: str
+    /// The club's ID and name.
+    pub club: u32
+    pub club_name: str
+    pub position: Position
+    /// Prices in steps of 0.1. `sell` is what the first sale of a player in the squad brings.
+    pub buy: i64
+    pub sell: i64
+    pub owned: bool
+    /// Projections for each of `Pool.weeks`.
+    pub points: Vec<f64>
+    pub minutes: Vec<f64>
+}
+
+/// Two clubs that play each other in a gameweek.
+@derive(Copy, Eq) pub struct Meeting {
+    pub week: u64
+    pub home: u32
+    pub away: u32
+}
+
+pub struct Pool {
+    pub players: Vec<Player>
+    /// The gameweeks of the plan.
+    pub weeks: Vec<u32>
+    pub meetings: Vec<Meeting>
+    /// In steps of 0.1.
+    pub bank: i64
+    /// Free transfers left for the first gameweek.
+    pub free: u32
+    /// Free transfers for the first gameweek before any were made. A wildcard brings them back.
+    pub free_before: u32
+    /// Whether the squad is picked from scratch.
+    pub preseason: bool
+    /// How many players the projections cover, before narrowing them down.
+    pub considered: u64
+    pub notes: Vec<str>
+}
+
+/// Why there is no plan, in words for the user.
+@derive(Show) pub struct Unsolvable { pub reason: str }
+
+pub fn Pool.index_of(p: Pool, id: u32) -> Option<u64> { p.players.find_index { x => x.id == id } }
+
+priv fn total(v: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for x in v { sum += x }
+    sum
+}
+
+/// The value below which `share` of `v` lies, between neighbours if need be.
+priv fn quantile(v: Vec<f64>, share: f64) -> f64 {
+    if v.is_empty() { return 0.0 }
+    let sorted = v.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    let at = std.f64.max(0.0, std.f64.min(1.0, share)) * (sorted.len() - 1).to_f64()
+    let low = at.floor().to_u64()
+    let high = std.num.min(low + 1, sorted.len() - 1)
+    sorted[low] + (sorted[high] - sorted[low]) * (at - low.to_f64())
+}
+
+/// The prices in a setting like `"8, 11.5"`, in steps of 0.1.
+pub fn price_points(text: Option<str>) -> Vec<f64> fails { BadSettings } {
+    let .Some(list) = text else { return [] }
+    let out: Vec<f64> = []
+    for part in list.split(",") {
+        if part.trim() == "" { continue }
+        out.push((std.num.parse_f64(part.trim()) catch { _ => fail BadSettings { reason: "pick_prices: $part is not a price" } }) * 10.0)
+    }
+    out
+}
+
+pub fn PickPrices.at(p: PickPrices, position: Position) -> Option<str> {
+    match position {
+        .G => p.keepers.clone()
+        .D => p.defenders.clone()
+        .M => p.midfielders.clone()
+        .F => p.forwards.clone()
+    }
+}
+
+/// Puts the projections, the game and the team together, and leaves out players who would not
+/// make a good squad anyway.
+pub fn Pool.build(league: League, fixtures: Vec<Fixture>, team: Team, data: Projections, s: Settings) -> Pool fails { Unsolvable, BadSettings } {
+    let next = s.override_next_gw ?? league.next_week() ?? 0
+    if next == 0 { fail Unsolvable { reason: "the season is over: there is no next gameweek" } }
+    if next > LAST_WEEK { fail Unsolvable { reason: "there is no gameweek $next" } }
+    let last = std.num.min(LAST_WEEK, next + s.horizon - 1)
+    let weeks = [w for w in next..last + 1]
+    let at: Vec<u64> = []
+    for w in weeks {
+        let .Some(i) = data.week(w) else {
+            fail Unsolvable { reason: "the projections have nothing for gameweek $w: choose a shorter horizon or import newer projections" }
+        }
+        at.push(i)
+    }
+    let notes: Vec<str> = []
+
+    // Everyone the projections cover, and the squad. Points decide the order.
+    let change: Map<u32, i64> = Map.new()
+    for c in s.price_changes { change.insert(c[0].to_u32(), (change.get(c[0].to_u32()) ?? 0) + c[1]) }
+    let holdings: Map<u32, Holding> = Map.new()
+    for h in team.picks { holdings.insert(h.element, h) }
+    let entries: Vec<Entry> = []
+    let covered: Set<u32> = Set.new()
+    let nothing = [0.0 for _ in weeks]
+    for p in data.players {
+        let _ = covered.insert(p.id)
+        let points = [p.points[i] for i in at]
+        let minutes = [p.minutes[i] for i in at]
+        if entry(league, p.id, change, holdings, points, minutes) is .Some(player) {
+            entries.push(Entry { player: move player, points: total(p.points), minutes: total(p.minutes) })
+        }
+    }
+    for h in team.picks {
+        if covered.contains(h.element) { continue }
+        let .Some(player) = entry(league, h.element, change, holdings, nothing, nothing) else {
+            fail Unsolvable { reason: "player ${h.element} of your team is not in the game" }
+        }
+        notes.push("${player.name} is in your team but not in the projections: no points are expected of them")
+        entries.push(Entry { player: move player, points: 0.0, minutes: 0.0 })
+    }
+    entries.sort_by { a, b => b.points.cmp(a.points) }
+    let considered = entries.len()
+
+    let safe: Set<u32> = Set.new()
+    for h in team.picks { let _ = safe.insert(h.element) }
+    for list in [s.locked.clone(), s.locked_fh.clone(), s.keep.clone()] { for id in list { let _ = safe.insert(id) } }
+    for x in player_weeks("locked_next_gw", s.locked_next_gw, next)? { let _ = safe.insert(x.0) }
+    for b in s.booked_transfers {
+        if b.transfer_in is .Some(id) { let _ = safe.insert(id) }
+        if b.transfer_out is .Some(id) { let _ = safe.insert(id) }
+    }
+    if s.pick_prices is .Some(prices) {
+        for position in POSITIONS {
+            for x in price_points(prices.at(position))? {
+                for e in entries {
+                    if e.player.position == position && (e.player.buy.to_f64() - x).abs() < 1e-6 { let _ = safe.insert(e.player.id) }
+                }
+            }
+        }
+    }
+    let star = quantile([e.points for e in entries], 1.0 - s.keep_top_ev_percent / 100.0)
+    for e in entries { if e.points > star { let _ = safe.insert(e.player.id) } }
+    entries.retain { e => e.minutes >= s.xmin_lb || safe.contains(e.player.id) }
+    if s.ev_per_price_cutoff != 0.0 {
+        let bargain = quantile([e.points / e.player.buy.to_f64() for e in entries], s.ev_per_price_cutoff / 100.0)
+        entries.retain { e => e.points / e.player.buy.to_f64() > bargain || safe.contains(e.player.id) }
+    }
+
+    let players: Vec<Player> = []
+    for e in entries { players.push(e.player.clone()) }
+    if s.randomized { shake(mut players, s) }
+
+    let meetings: Vec<Meeting> = []
+    for f in fixtures {
+        let .Some(gw) = f.event else { continue }
+        if gw >= next && gw <= last { meetings.push(Meeting { week: (gw - next).to_u64(), home: f.team_h, away: f.team_a }) }
+    }
+    let before = team.transfers.limit ?? 1
+    Pool {
+        players: move players,
+        weeks: move weeks,
+        meetings: move meetings,
+        bank: team.transfers.bank,
+        free: if s.preseason { 0 } else { free_transfers(if team.transfers.limit is .Some(n) { n - team.transfers.made } else { 1 }) },
+        free_before: free_transfers(before),
+        preseason: s.preseason,
+        considered,
+        notes: move notes,
+    }
+}
+
+priv fn free_transfers(n: i64) -> u32 { std.num.max(0, std.num.min(n, 5)).to_u32() }
+
+priv struct Entry {
+    player: Player
+    /// Over every gameweek in the file, not only the horizon.
+    points: f64
+    minutes: f64
+}
+
+priv fn entry(league: League, id: u32, change: Map<u32, i64>, holdings: Map<u32, Holding>, points: Vec<f64>, minutes: Vec<f64>) -> Option<Player> {
+    let .Some(e) = league.element(id) else { return .None }
+    let .Some(position) = e.position() else { return .None }
+    let buy = e.now_cost + (change.get(id) ?? 0)
+    let held = holdings.lookup(id)
+    .Some(Player {
+        id,
+        name: e.web_name.clone(),
+        club: e.team,
+        club_name: if league.club(e.team) is .Some(t) { t.name.clone() } else { "" },
+        position,
+        buy,
+        sell: if held is .Some(h) { h.selling_price } else { buy },
+        owned: held is .Some(_),
+        points: points.clone(),
+        minutes: minutes.clone(),
+    })
+}
+
+/// Adds noise to the points, the more so the less sure a player is of their minutes.
+priv fn shake(mut players: Vec<Player>, s: Settings) {
+    let rng = std.rand.seeded(s.randomization_seed ?? 0)
+    for i in 0..players.len() {
+        for w in 0..players[i].points.len() {
+            let doubt = (92.0 - players[i].minutes[w]) / 134.0
+            players[i].points[w] *= 1.0 + doubt * rng.normal() * s.randomization_strength
+        }
+    }
+}

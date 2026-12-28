@@ -1,0 +1,83 @@
+/// Matching player names between sources that spell them differently.
+namespace fpl
+
+priv struct Folding { plain: str, accented: str }
+
+priv const FOLDINGS: [Folding; 19] = [
+    Folding { plain: "a", accented: "àáâãäåāăą" },
+    Folding { plain: "ae", accented: "æ" },
+    Folding { plain: "c", accented: "çćĉċč" },
+    Folding { plain: "d", accented: "ďđð" },
+    Folding { plain: "e", accented: "èéêëēĕėęě" },
+    Folding { plain: "g", accented: "ĝğġģ" },
+    Folding { plain: "h", accented: "ĥħ" },
+    Folding { plain: "i", accented: "ìíîïĩīĭįı" },
+    Folding { plain: "l", accented: "ĺļľŀł" },
+    Folding { plain: "n", accented: "ñńņň" },
+    Folding { plain: "o", accented: "òóôõöøōŏő" },
+    Folding { plain: "oe", accented: "œ" },
+    Folding { plain: "r", accented: "ŕŗř" },
+    Folding { plain: "s", accented: "śŝşšș" },
+    Folding { plain: "ss", accented: "ß" },
+    Folding { plain: "t", accented: "ţťŧț" },
+    Folding { plain: "u", accented: "ùúûüũūŭůűų" },
+    Folding { plain: "y", accented: "ýÿ" },
+    Folding { plain: "z", accented: "źżž" },
+]
+
+/// `name` in lower case without accents, with everything but letters and digits as spaces.
+pub fn fold(name: str) -> str {
+    let out = ""
+    for c in name.lower().chars() {
+        let text = std.text.from_scalar(c)
+        if c < 128 {
+            out.push(if std.text.is_ascii_alnum(c.to_u8()) { text } else { " " })
+            continue
+        }
+        let plain = " "
+        for f in FOLDINGS { if f.accented.contains(text) { plain = f.plain.clone() } }
+        out.push(plain)
+    }
+    out
+}
+
+/// How alike two folded names are, from 0 to 100, no matter the order of the words. 100 when one
+/// has all the words of the other: fuzzywuzzy's `token_set_ratio`.
+pub fn likeness(a: str, b: str) -> u64 {
+    let x = word_set(a)
+    let y = word_set(b)
+    if x.is_empty() || y.is_empty() { return 0 }
+    let shared = std.text.join([w.clone() for w in x if y.contains(w)], " ")
+    let left = joined(shared, [w.clone() for w in x if !y.contains(w)])
+    let right = joined(shared, [w.clone() for w in y if !x.contains(w)])
+    std.num.max(ratio(left, right), if shared == "" { 0 } else { std.num.max(ratio(shared, left), ratio(shared, right)) })
+}
+
+priv fn word_set(s: str) -> Vec<str> {
+    let words = s.split_whitespace()
+    words.sort()
+    words.dedup()
+    words
+}
+
+priv fn joined(shared: str, rest: Vec<str>) -> str {
+    let tail = std.text.join(rest, " ")
+    if shared == "" { return tail }
+    if tail == "" { shared.clone() } else { "$shared $tail" }
+}
+
+/// Twice the longest common subsequence over the length of both, in percent.
+priv fn ratio(a: str, b: str) -> u64 {
+    let total = a.len() + b.len()
+    if total == 0 { return 100 }
+    let row: Vec<u64> = [0 for _ in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = 0
+        for j in 0..b.len() {
+            let above = row[j + 1]
+            row[j + 1] = if a.byte(i) == b.byte(j) { diagonal + 1 } else { std.num.max(above, row[j]) }
+            diagonal = above
+        }
+    }
+    (200.0 * row[b.len()].to_f64() / total.to_f64()).round().to_u64()
+}

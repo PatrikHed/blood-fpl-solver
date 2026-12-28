@@ -1,18 +1,11 @@
-*.txt
-*.mps
-*.sol
-*.cmd
-*.code-workspace
-**/__pycache__/
-output/*
-archive/*
-solver/*
-*/.ipynb_checkpoints/*
-*.log
-*.sol
-*.mps
-*.opt
-*.csv
-*.png
-_test*.*
+# Built and downloaded
+.blood/
 .cache/
+*.part
+
+# Yours: projections, team and results
+data/*.csv
+data/team.json
+data/results/*
+data/images/*
+!.gitkeep

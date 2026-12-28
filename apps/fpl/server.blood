@@ -1,0 +1,367 @@
+/// The web interface: static files from `apps/fpl/web` and a JSON API for them.
+///
+/// It is for the user of this computer alone. It listens on the loopback address only, and refuses
+/// requests that other web sites make through the browser.
+namespace fpl_solver
+
+priv const WEB: str = "apps/fpl/web"
+/// Room for a projection file.
+priv const MAX_BODY: u64 = 16_777_216
+
+@derive(Copy) priv enum Route {
+    File, State, SaveSettings, Players, Team, SaveTeam, Check, Source, Import, DropSource,
+    Status, Start, Stop, Runs, Run, RunCsv, RunSvg, DropRun, Moves,
+}
+
+priv struct Address {
+    method: http.Method
+    path: str
+    route: Route
+}
+
+priv fn addresses() -> Vec<Address> {
+    [
+        Address { method: .Get, path: "/", route: .File },
+        Address { method: .Get, path: "/{file}", route: .File },
+        Address { method: .Get, path: "/api/state", route: .State },
+        Address { method: .Put, path: "/api/settings", route: .SaveSettings },
+        Address { method: .Get, path: "/api/game", route: .Players },
+        Address { method: .Get, path: "/api/team", route: .Team },
+        Address { method: .Put, path: "/api/team", route: .SaveTeam },
+        Address { method: .Post, path: "/api/check", route: .Check },
+        Address { method: .Get, path: "/api/sources/{name}", route: .Source },
+        Address { method: .Put, path: "/api/sources/{name}", route: .Import },
+        Address { method: .Delete, path: "/api/sources/{name}", route: .DropSource },
+        Address { method: .Get, path: "/api/job", route: .Status },
+        Address { method: .Post, path: "/api/job", route: .Start },
+        Address { method: .Delete, path: "/api/job", route: .Stop },
+        Address { method: .Get, path: "/api/runs", route: .Runs },
+        Address { method: .Get, path: "/api/runs/{name}", route: .Run },
+        Address { method: .Delete, path: "/api/runs/{name}", route: .DropRun },
+        Address { method: .Get, path: "/api/runs/{name}/{plan}/csv", route: .RunCsv },
+        Address { method: .Get, path: "/api/runs/{name}/{plan}/svg", route: .RunSvg },
+        Address { method: .Get, path: "/api/moves/{batch}", route: .Moves },
+    ]
+}
+
+/// All the page needs to begin with.
+@derive(std.Json) priv struct State {
+    fields: Vec<fpl.Field>
+    defaults: std.json.Value
+    /// What `data/user_settings.json` says.
+    settings: std.json.Value
+    sources: Vec<str>
+    has_team: bool
+}
+
+@derive(std.Json) priv struct PlayerRow {
+    id: u32
+    name: str
+    club: str
+    position: str
+    price: f64
+}
+
+@derive(std.Json) priv struct Game {
+    /// The gameweek whose deadline is next.
+    next: u32
+    last: u32
+    players: Vec<PlayerRow>
+}
+
+@derive(std.Json) priv struct TeamRow {
+    id: u32
+    name: str
+    club: str
+    position: str
+    price: f64
+    sells_for: f64
+}
+
+@derive(std.Json) priv struct TeamView {
+    bank: f64
+    free: i64
+    made: i64
+    wildcard: bool
+    players: Vec<TeamRow>
+}
+
+/// A run in the list, without its plans.
+@derive(std.Json) priv struct RunRow {
+    name: str
+    created: str
+    source: str
+    batch: Option<str>
+    plans: u64
+    weeks: str
+    buys: str
+    sells: str
+    chips: str
+    score: f64
+}
+
+@derive(std.Json) priv struct StartOrder {
+    /// `solve` or `simulate`.
+    kind: str
+    count: u64 = 100
+    parallel: Option<u64> = .None
+    binaries: bool = false
+}
+
+@derive(std.Json) priv struct MovesView {
+    now: fpl.WeekMoves
+    weeks: Vec<u32>
+    buys: Vec<fpl.Tally>
+    sells: Vec<fpl.Tally>
+    squad: Vec<fpl.Popular>
+    plans: u64
+}
+
+@derive(std.Json) priv struct Saved { notes: Vec<str> }
+
+/// Whether the request comes from the page itself or from outside a browser. Another site can make
+/// a browser send requests here, with its own address as the origin or with a name of its own that
+/// leads to this computer.
+pub fn is_ours(host: Option<str>, origin: Option<str>) -> bool {
+    let .Some(h) = host else { return false }
+    let name = h.split(":")[0].clone()
+    if name != "localhost" && name != "127.0.0.1" { return false }
+    if origin is .Some(o) { return o == "http://$h" }
+    true
+}
+
+priv fn json_text(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn state() -> State needs { std.sys.Fs } fails { Stop } {
+    let defaults = std.json.decode<fpl.Settings>("{}") catch { _ => fail Stop { reason: "the settings have no defaults" } }
+    let own = json_text(text_at(USER_SETTINGS) ?? "{}")
+    State {
+        fields: fpl.fields(),
+        defaults: json_text(std.json.encode(defaults)),
+        settings: if own.is_object() { own } else { json_text("{}") },
+        // A mix that was saved under its usual name is not a source of its own.
+        sources: [n.clone() for n in names_in(DATA, ".csv") if n != "mixed"],
+        has_team: text_at(TEAM) is .Some(_),
+    }
+}
+
+/// Only text of a proper settings object is written.
+priv fn save_settings(text: str) -> Saved needs { std.sys.Fs } fails { Stop } {
+    let (_, notes) = fpl.Settings.from_layers([text.clone()]) catch { fpl.BadSettings { reason } => fail Stop { reason } }
+    save(USER_SETTINGS, "${std.json.encode_pretty(json_text(text))}\n")?
+    Saved { notes: move notes }
+}
+
+priv fn players() -> Game needs { std.sys.Host } fails { Stop } {
+    let game = league()?
+    let out: Vec<PlayerRow> = []
+    for e in game.elements {
+        let .Some(p) = e.position() else { continue }
+        out.push(PlayerRow { id: e.id, name: e.web_name.clone(), club: if game.club(e.team) is .Some(t) { t.short_name.clone() } else { "" }, position: p.letter(), price: e.now_cost.to_f64() / 10.0 })
+    }
+    Game { next: game.next_week() ?? fpl.LAST_WEEK, last: fpl.LAST_WEEK, players: move out }
+}
+
+priv fn team() -> TeamView needs { std.sys.Host } fails { Stop } {
+    let game = league()?
+    let t = load_team(load_settings([])?, game)?
+    let out: Vec<TeamRow> = []
+    for h in t.picks {
+        let .Some(e) = game.element(h.element) else { continue }
+        out.push(TeamRow {
+            id: e.id,
+            name: e.web_name.clone(),
+            club: if game.club(e.team) is .Some(c) { c.short_name.clone() } else { "" },
+            position: if e.position() is .Some(p) { p.letter() } else { "" },
+            price: e.now_cost.to_f64() / 10.0,
+            sells_for: h.selling_price.to_f64() / 10.0,
+        })
+    }
+    TeamView { bank: t.transfers.bank.to_f64() / 10.0, free: t.transfers.limit ?? 1, made: t.transfers.made, wildcard: t.on_wildcard(), players: move out }
+}
+
+priv fn save_team(text: str) needs { std.sys.Fs } fails { Stop } {
+    let t = std.json.decode<fpl.Team>(text) catch { std.json.Bad { field: name, expected, .. } =>
+        fail Stop { reason: "this is not what my-team answers: ${name ?? "it"} should be ${fpl.in_words(expected)}" }
+    }
+    if t.picks.len() != 15 { fail Stop { reason: "this team has ${t.picks.len()} players, not 15" } }
+    save(TEAM, text)?
+}
+
+priv fn runs() -> Vec<RunRow> needs { std.sys.Fs } {
+    let out: Vec<RunRow> = []
+    let names = names_in(RESULTS, ".json")
+    for name in names {
+        let .Some(r) = saved_run(name) else { continue }
+        if r.plans.is_empty() { continue }
+        let p: view fpl.Plan = r.plans[0]
+        out.push(RunRow {
+            name: name.clone(), created: r.created.clone(), source: r.source.clone(), batch: r.batch.clone(), plans: r.plans.len(),
+            weeks: "${p.weeks[0].gw}–${p.weeks[p.weeks.len() - 1].gw}", buys: p.buys(), sells: p.sells(), chips: p.chips(), score: p.score,
+        })
+    }
+    out.sort_by { a, b => b.created.cmp(a.created) }
+    out
+}
+
+priv fn existing_run(name: str) -> fpl.Run needs { std.sys.Fs } fails { Stop } {
+    if !is_plain_name(name) { fail Stop { reason: "there is no such run" } }
+    saved_run(name) ?? fail Stop { reason: "there is no such run" }
+}
+
+/// Deletes a run and the CSV files of its solutions.
+priv fn drop_run(name: str) needs { std.sys.Fs } fails { Stop } {
+    let r = existing_run(name)?
+    for p in r.plans { std.sys.Fs.remove("$RESULTS/${name}_${p.number}.csv") catch { _ => () } }
+    std.sys.Fs.remove("$RESULTS/$name.json") catch { _ => fail Stop { reason: "cannot delete the run" } }
+}
+
+priv fn moves(batch: str) -> MovesView needs { std.sys.Fs } fails { Stop } {
+    if !is_plain_name(batch) { fail Stop { reason: "there is no such simulation" } }
+    let plans = saved_plans(if batch == "all" { .None } else { .Some(batch.clone()) })
+    if plans.is_empty() { fail Stop { reason: "there are no plans to compare" } }
+    let gw = fpl.weeks_of(plans)[0]
+    MovesView {
+        now: fpl.moves_in_week(plans, gw),
+        weeks: fpl.weeks_of(plans),
+        buys: fpl.moves_by_player(plans, false),
+        sells: fpl.moves_by_player(plans, true),
+        squad: fpl.squads_in_week(plans, gw),
+        plans: plans.len(),
+    }
+}
+
+/// The arguments for what the page asks to run. The page shows the plans itself.
+priv fn arguments(o: StartOrder) -> Vec<str> fails { Stop } {
+    let kind: view str = o.kind
+    match kind {
+        "solve" => ["solve", "--verbose", "yes", "--print_squads", "no", "--print_result_table", "no", "--print_transfer_chip_summary", "no", "--print_decay_metrics", "no"]
+        "simulate" => {
+            let out: Vec<str> = ["simulate", "--count", "${o.count}", "--use_binaries", if o.binaries { "yes" } else { "no" }]
+            if o.parallel is .Some(n) {
+                out.push("--parallel")
+                out.push("$n")
+            }
+            out
+        }
+        _ => fail Stop { reason: "there is no such thing to run" }
+    }
+}
+
+priv fn kind_of(file: str) -> str {
+    if file.ends_with(".html") { return "text/html; charset=utf-8" }
+    if file.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if file.ends_with(".css") { return "text/css; charset=utf-8" }
+    if file.ends_with(".svg") { return "image/svg+xml" }
+    "application/octet-stream"
+}
+
+priv fn static_file(name: str) -> http.Response needs { std.sys.Fs } {
+    if !is_plain_name(name) { return http.Response.error_json(404, "not_found", "there is no such file") }
+    let bytes = std.sys.Fs.read(if name == "icon.svg" { "assets/icon.svg" } else { "$WEB/$name" }) catch { _ => return http.Response.error_json(404, "not_found", "there is no such file") }
+    http.Response.bytes(200, move bytes).with_content_type(kind_of(name)).with_header("cache-control", "no-cache")
+}
+
+pub layer Pages: http.App needs { std.sys.Host } {
+    let job: std.sync.Shared<std.sync.Mutex<Job>> = std.sync.Shared.new(std.sync.Mutex.new(Job {}))
+    defer end_job(move job)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let list = addresses()
+        for i in 0..list.len() { b.add(list[i].method, list[i].path, i.to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        if !is_ours(req.header("host"), req.header("origin")) { return http.Response.error_json(403, "forbidden", "open this page at http://localhost") }
+        let list = addresses()
+        let answer = try { answer_to(list[req.route_id().to_u64()].route, req, job)? } catch {
+            Stop { reason } => http.Response.error_json(400, "refused", reason)
+        }
+        answer
+            .with_header("content-security-policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+            .with_header("x-content-type-options", "nosniff")
+    }
+}
+
+priv fn answer_to(route: Route, req: http.Request, job: std.sync.Shared<std.sync.Mutex<Job>>) -> http.Response needs { std.sys.Host } fails { Stop } {
+    let first = ""
+    std.enc.push_percent_decode(mut first, req.param(0) ?? "") catch { _ => fail Stop { reason: "the address is not valid" } }
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    match route {
+        .File => static_file(if first == "" { "index.html" } else { first })
+        .State => http.Response.json(200, state()?)
+        .SaveSettings => http.Response.json(200, save_settings(body)?)
+        .Players => http.Response.json(200, players()?)
+        .Team => http.Response.json(200, team()?)
+        .SaveTeam => {
+            save_team(body)?
+            http.Response.no_content()
+        }
+        .Check => http.Response.json(200, check_projections("", req.body_bytes())?)
+        .Source => {
+            if !is_plain_name(first) { fail Stop { reason: "there is no such file" } }
+            http.Response.json(200, describe(first, load_projections(first, league()?)?, league()?))
+        }
+        .Import => http.Response.json(200, import_projections(first, req.body_bytes())?)
+        .DropSource => {
+            if !is_plain_name(first) { fail Stop { reason: "there is no such file" } }
+            std.sys.Fs.remove("$DATA/$first.csv") catch { _ => fail Stop { reason: "cannot delete $first" } }
+            http.Response.no_content()
+        }
+        .Status => http.Response.json(200, std.sync.Shared.with_mutex(job, { mut j => j.status() }))
+        .Start => {
+            let order = std.json.decode<StartOrder>(body) catch { _ => fail Stop { reason: "say what to run" } }
+            let args = arguments(order)?
+            let began = std.sync.Shared.with_mutex(job, { mut j => try { if j.start(args)? { "" } else { "something is running already" } } catch { Stop { reason } => reason } })
+            if began != "" { fail Stop { reason: began } }
+            http.Response.json(200, std.sync.Shared.with_mutex(job, { mut j => j.status() }))
+        }
+        .Stop => {
+            std.sync.Shared.with_mutex(job, { mut j => j.stop() })
+            http.Response.no_content()
+        }
+        .Runs => http.Response.json(200, runs())
+        .Run => http.Response.json(200, existing_run(first)?)
+        .DropRun => {
+            drop_run(first)?
+            http.Response.no_content()
+        }
+        .RunCsv | .RunSvg => {
+            let r = existing_run(first)?
+            let number = std.num.parse_u64(req.param(1) ?? "") catch { _ => fail Stop { reason: "there is no such solution" } }
+            if number >= r.plans.len() { fail Stop { reason: "there is no such solution" } }
+            let p: view fpl.Plan = r.plans[number]
+            if route is .RunCsv {
+                return http.Response.text(200, p.to_csv()).with_content_type("text/csv; charset=utf-8").with_header("content-disposition", "attachment; filename=\"plan_$number.csv\"")
+            }
+            http.Response.text(200, p.to_svg()).with_content_type("image/svg+xml")
+        }
+        .Moves => http.Response.json(200, moves(first)?)
+    }
+}
+
+/// Stops what still runs when the server ends.
+priv fn end_job(move job: std.sync.Shared<std.sync.Mutex<Job>>) needs { std.sys.Host } {
+    std.sync.Shared.release_mutex_with(move job) { move j => j.end() }
+}
+
+/// Serves the web interface until the program is stopped.
+pub fn serve(port: u16) needs { std.sys.Host } fails { Stop } {
+    if text_at("$WEB/index.html") is .None { fail Stop { reason: "cannot find $WEB: run this from the folder of the project" } }
+    provide { Pages } {
+        std.sys.Stdio.eprintln("Open http://localhost:$port in your browser. Stop with Ctrl-C.")
+        try {
+            let listener = http.listen(port)?
+            defer close_listener(move listener)
+            let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+            defer close_signals(move signals)
+            let o = http.ServeOptions { config: http.Config { max_body: MAX_BODY }, tick_ms: .Some(1000), drain_ms: 500 }
+            http.serve_on_signals(listener, signals, o, { _ => .Continue })?
+        } catch { _ => fail Stop { reason: "cannot listen on port $port. Is it in use? Choose another with --port" } }
+    }
+}
+
+priv fn close_listener(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close(move fd) catch { _ => () } }
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { std.sys.Signals.close(move w) catch { _ => () } }

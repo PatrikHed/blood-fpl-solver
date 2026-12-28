@@ -1,0 +1,3 @@
+[submodule "vendor/linsolve"]
+	path = vendor/linsolve
+	url = https://github.com/PatrikHed/linsolve.git

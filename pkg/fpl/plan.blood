@@ -1,0 +1,285 @@
+/// What the solver answers: who to buy, sell and field in every gameweek.
+namespace fpl
+
+/// A player in a line-up or on a bench.
+@derive(std.Json) pub struct Pick {
+    pub id: u32
+    pub name: str
+    pub club: str
+    pub position: Position
+    pub points: f64
+    pub minutes: f64
+    pub captain: bool = false
+    pub vice: bool = false
+}
+
+/// A player bought or sold, and for how much.
+@derive(std.Json) pub struct Move {
+    pub id: u32
+    pub name: str
+    pub club: str
+    pub position: Position
+    pub price: f64
+    pub points: f64
+    pub minutes: f64
+}
+
+@derive(std.Json) pub struct WeekPlan {
+    pub gw: u32
+    /// `WC`, `FH`, `BB` or `TC`.
+    pub chip: Option<str>
+    /// Free transfers to begin with, transfers paid for, and transfers made.
+    pub free: u32
+    pub paid: u32
+    pub made: u32
+    pub bank_before: f64
+    pub bank: f64
+    pub buys: Vec<Move>
+    pub sells: Vec<Move>
+    /// By position, then rising points.
+    pub lineup: Vec<Pick>
+    /// The goalkeeper, then the outfield substitutes in order. Empty with Bench Boost.
+    pub bench: Vec<Pick>
+    /// The real squad while a Free Hit one plays.
+    pub resting: Vec<Pick>
+    /// Points expected of the line-up, captain included.
+    pub points: f64
+    /// What the week adds to the goal, before the decay.
+    pub value: f64
+}
+
+@derive(std.Json) pub struct Plan {
+    /// 0 for the first solution.
+    pub number: u32
+    /// Whether LinSolve proved that there is nothing better than `gap` allows.
+    pub proved: bool
+    /// How much better a plan could still be, as a share of the score.
+    pub gap: f64
+    pub seconds: f64
+    pub score: f64
+    pub points: f64
+    pub weeks: Vec<WeekPlan>
+}
+
+/// The names of the players bought in the first gameweek, or `-`.
+pub fn Plan.buys(p: Plan) -> str { listed([m.name.clone() for m in p.weeks[0].buys]) }
+
+pub fn Plan.sells(p: Plan) -> str { listed([m.name.clone() for m in p.weeks[0].sells]) }
+
+/// The chips and their gameweeks, like `WC20, BB26`.
+pub fn Plan.chips(p: Plan) -> str {
+    let out: Vec<str> = []
+    for w in p.weeks { if w.chip is .Some(c) { out.push("$c${w.gw}") } }
+    listed(out)
+}
+
+priv fn listed(items: Vec<str>) -> str { if items.is_empty() { "-" } else { std.text.join(items, ", ") } }
+
+/// What the plan is worth if points lose `1 - base` of their value each gameweek.
+pub fn Plan.worth_at(p: Plan, base: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..p.weeks.len() { sum += p.weeks[i].value * base.pow(i.to_f64()) }
+    sum
+}
+
+/// The best plan that differs from those before it as the settings ask. None when there is none.
+pub fn Planner.next(mut b: Planner, pool: Pool, s: Settings) -> Option<Plan> needs { std.tasks.Tasks } fails { Unsolvable } {
+    let answer = b.model.solve_parallel(time_limit: s.secs, gap: s.gap)
+    if !answer.has_solution() {
+        if answer.status == .Infeasible { return .None }
+        fail Unsolvable { reason: "LinSolve stopped without a plan (${answer.status.label()}). Raise secs or shorten the horizon." }
+    }
+    let plan = b.read(pool, s, answer)
+    b.exclude(pool, s, answer)
+    b.found += 1
+    .Some(plan)
+}
+
+/// The players for whom `x` is on.
+priv fn chosen(answer: linsolve.Solution, x: Vec<linsolve.Var>) -> Vec<u64> { [i for i in 0..x.len() if answer.is_on(x[i])] }
+
+/// Reads who is where from the solution. Money, free transfers and points are worked out again
+/// from that, so that a plan holds even where the solver only just does.
+priv fn Planner.read(b: Planner, pool: Pool, s: Settings, answer: linsolve.Solution) -> Plan {
+    let weeks: Vec<WeekPlan> = []
+    let owned = [i for i in 0..pool.players.len() if pool.players[i].owned]
+    let first_sale = [i for i in 0..pool.players.len() if pool.players[i].owned]
+    let bank = pool.bank.to_f64() / 10.0
+    let free = pool.free
+    let worth = s.free_worth()
+    let worth_before = 0.0
+    let score = 0.0
+    let points = 0.0
+    for w in 0..pool.weeks.len() {
+        let v: view WeekVars = b.weeks[w]
+        let chip: Option<Chip> = .None
+        for c in CHIPS { if b.chip(w, c) is .Some(x) && answer.is_on(x) { chip = .Some(c) } }
+        if w == 0 && chip == .Some(.WC) { free = pool.free_before }
+        let squad = chosen(answer, v.squad)
+        let start = chosen(answer, v.start)
+        let playing = if chip == .Some(.FH) { chosen(answer, v.guest) } else { squad.clone() }
+        let before = bank
+        let sells: Vec<Move> = []
+        let buys: Vec<Move> = []
+        for i in owned {
+            if squad.contains(i) { continue }
+            let price = if first_sale.contains(i) { pool.players[i].sell } else { pool.players[i].buy }
+            first_sale.retain { j => j != i }
+            bank += price.to_f64() / 10.0
+            sells.push(pool.moved(i, w, price))
+        }
+        for i in squad {
+            if owned.contains(i) { continue }
+            bank -= pool.players[i].buy.to_f64() / 10.0
+            buys.push(pool.moved(i, w, pool.players[i].buy))
+        }
+        let made = sells.len().to_u32()
+        let counted = if chip == .Some(.WC) { 0 } else { made }
+        let paid = counted.saturating_sub(free)
+        if w > 0 { bank -= counted.to_f64() * (s.itb_loss_per_transfer ?? 0.0) }
+        let (lineup, bench, expected, value) = pool.field(s, w, start, playing, chip == .Some(.TC))
+        value += s.itb_value * bank - s.hit_cost * paid.to_f64() - (s.ft_use_penalty ?? 0.0) * counted.to_f64()
+        value += worth[free.to_u64()] - worth_before
+        value -= pool.meeting_cost(s, w, start)
+        worth_before = worth[free.to_u64()]
+        score += s.discount(w) * value
+        points += expected
+        weeks.push(WeekPlan {
+            gw: pool.weeks[w],
+            chip: if chip is .Some(c) { .Some(c.label()) } else { .None },
+            free, paid, made,
+            bank_before: tidy(before),
+            bank: tidy(bank),
+            buys: move buys,
+            sells: move sells,
+            lineup: move lineup,
+            bench: move bench,
+            resting: if chip == .Some(.FH) { [pool.pick(i, w) for i in squad] } else { [] },
+            points: expected,
+            value,
+        })
+        free = if chip == .Some(.WC) || chip == .Some(.FH) { std.num.max(free, 1) } else { std.num.min(free.saturating_sub(counted) + 1, 5) }
+        owned = move squad
+    }
+    Plan { number: b.found, proved: answer.status == .Optimal, gap: answer.gap(), seconds: answer.seconds, score, points, weeks: move weeks }
+}
+
+/// Without the noise of adding tenths, and never minus zero.
+priv fn tidy(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 + 0.0 }
+
+priv fn Pool.pick(pool: Pool, i: u64, w: u64) -> Pick {
+    let p: view Player = pool.players[i]
+    Pick { id: p.id, name: p.name.clone(), club: p.club_name.clone(), position: p.position, points: p.points[w], minutes: p.minutes[w] }
+}
+
+priv fn Pool.moved(pool: Pool, i: u64, w: u64, price: i64) -> Move {
+    let p: view Player = pool.players[i]
+    Move { id: p.id, name: p.name.clone(), club: p.club_name.clone(), position: p.position, price: price.to_f64() / 10.0, points: p.points[w], minutes: p.minutes[w] }
+}
+
+/// Picks the captains and orders the bench, which is easy once the eleven are known. Returns the
+/// line-up, the bench, the points of the line-up and what line-up and bench add to the goal.
+priv fn Pool.field(pool: Pool, s: Settings, w: u64, start: Vec<u64>, squad: Vec<u64>, triple: bool) -> (Vec<Pick>, Vec<Pick>, f64, f64) {
+    let points = [p.points[w] for p in pool.players]
+    let extra = if triple { 2.0 } else { 1.0 }
+    let best = -std.f64.INFINITY
+    let captain = start[0]
+    let vice = start[0]
+    for a in start {
+        for b in start {
+            if a == b { continue }
+            let x = extra * points[a] + s.vcap_weight * points[b]
+            if x > best {
+                best = x
+                captain = a
+                vice = b
+            }
+        }
+    }
+    let order = start.clone()
+    order.sort_by { a, b => pool.players[a].position.rank().cmp(pool.players[b].position.rank()).then(points[a].cmp(points[b])) }
+    let expected = extra * points[captain]
+    for i in start { expected += points[i] }
+    let value = expected + s.vcap_weight * points[vice]
+
+    // The best substitute goes where the bench counts most.
+    let keepers = [i for i in squad if !start.contains(i) && pool.players[i].position == .G]
+    let others = [i for i in squad if !start.contains(i) && pool.players[i].position != .G]
+    others.sort_by { a, b => points[b].cmp(points[a]) }
+    let weights = [s.bench_weights.first, s.bench_weights.second, s.bench_weights.third]
+    let places: Vec<u64> = [0, 1, 2]
+    places.sort_by { a, b => weights[b].cmp(weights[a]) }
+    let bench: Vec<Option<u64>> = [.None, .None, .None]
+    for j in 0..std.num.min(others.len(), 3) {
+        bench[places[j]] = .Some(others[j])
+        value += weights[places[j]] * points[others[j]]
+    }
+    for i in keepers { value += s.bench_weights.keeper * points[i] }
+
+    let lineup = [Pick { captain: i == captain, vice: i == vice, ..pool.pick(i, w) } for i in order]
+    let subs = [pool.pick(i, w) for i in keepers]
+    for i in bench { if i is .Some(j) { subs.push(pool.pick(j, w)) } }
+    (move lineup, move subs, expected, value)
+}
+
+/// What pairs who meet each other take off.
+priv fn Pool.meeting_cost(pool: Pool, s: Settings, w: u64, start: Vec<u64>) -> f64 {
+    if (s.meetings() ?? .Allow) != .Penalise { return 0.0 }
+    let cost = 0.0
+    for a in start {
+        for b in start {
+            let x: view Player = pool.players[a]
+            let y: view Player = pool.players[b]
+            if x.minutes[w] <= 0.0 || y.minutes[w] <= 0.0 { continue }
+            if s.opposing_play_group != "all" && x.position.defends() == y.position.defends() { continue }
+            if pool.meetings.contains(Meeting { week: w, home: x.club, away: y.club }) { cost += 2.0 * s.opposing_play_penalty }
+        }
+    }
+    cost
+}
+
+/// Rules out the plan just found, and those like it.
+priv fn Planner.exclude(mut b: Planner, pool: Pool, s: Settings, answer: linsolve.Solution) {
+    if b.found + 1 >= s.num_iterations { return }
+    let kind = s.iteration_criteria.clone()
+    if s.use_fh.contains(pool.weeks[0]) && kind.starts_with("this_gw_transfer_in") { kind = "this_gw_lineup" }
+    if kind == "this_gw_lineup" {
+        let same = [b.weeks[0].start[i] for i in chosen(answer, b.weeks[0].start)]
+        let most = same.len().to_f64() - s.iteration_difference.to_f64()
+        b.row("other_lineup", linsolve.sum(same).le(most))
+        return
+    }
+    // The number of variables that change has to be at least 1.
+    let changes = linsolve.Expr.new()
+    let kept: f64 = 0.0
+    if kind == "chip_gws" {
+        for w in 0..pool.weeks.len() {
+            for c in CHIPS {
+                if c == .TC { continue }
+                let .Some(x) = b.chip(w, c) else { continue }
+                changes.add_term(x, if answer.is_on(x) { -1.0 } else { 1.0 })
+                if answer.is_on(x) { kept += 1.0 }
+            }
+        }
+    }
+    let weeks: Vec<u64> = if kind == "target_gws_transfer_in" {
+        [w for w in 0..pool.weeks.len() if s.iteration_target.contains(pool.weeks[w]) || (s.iteration_target.is_empty() && w == 0)]
+    } else { [0] }
+    for w in weeks {
+        for p in 0..pool.players.len() {
+            if kind != "chip_gws" && kind != "this_gw_transfer_out" {
+                let x = b.weeks[w].buy[p]
+                changes.add_term(x, if answer.is_on(x) { -1.0 } else { 1.0 })
+                if answer.is_on(x) { kept += 1.0 }
+            }
+            if kind == "this_gw_transfer_out" || kind == "this_gw_transfer_in_out" {
+                let sale = linsolve.Expr.new()
+                b.push_sale(mut sale, w, p, 1.0)
+                let on = answer.eval(sale) > 0.5
+                b.push_sale(mut changes, w, p, if on { -1.0 } else { 1.0 })
+                if on { kept += 1.0 }
+            }
+        }
+    }
+    b.row("other_plan", changes.ge(1.0 - kept))
+}

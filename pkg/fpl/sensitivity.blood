@@ -1,0 +1,154 @@
+/// What many plans have in common.
+namespace fpl
+
+/// Something that several plans do.
+@derive(std.Json) pub struct Tally {
+    pub name: str
+    pub plans: u64
+    /// Of all plans, from 0 to 1.
+    pub share: f64
+    /// How often as the first solution, the second and so on, or in each gameweek.
+    pub split: Vec<u64>
+    /// More for better solutions: 10 for a first one, 9 for a second and 8 for a third.
+    pub score: u64
+}
+
+/// A squad member's count: how often they are in the squad, and how often in the line-up.
+@derive(std.Json) pub struct Popular {
+    pub name: str
+    pub position: Position
+    pub squads: u64
+    pub lineups: u64
+}
+
+@derive(std.Json) pub struct WeekMoves {
+    pub gw: u32
+    pub plans: u64
+    pub buys: Vec<Tally>
+    pub sells: Vec<Tally>
+    pub moves: Vec<Tally>
+}
+
+/// Moves of the plan in gameweek `gw`, as `bought`, `sold` and `sold -> bought`.
+priv fn Plan.moves_in(p: Plan, gw: u32) -> Option<(str, str)> {
+    for w in p.weeks {
+        if w.gw != gw { continue }
+        if w.buys.is_empty() { return .Some(("No transfer", "No transfer")) }
+        return .Some((in_order(w.buys), in_order(w.sells)))
+    }
+    .None
+}
+
+/// The names of the players, the same way round no matter who came first.
+priv fn in_order(moves: Vec<Move>) -> str {
+    let order = [i for i in 0..moves.len()]
+    order.sort_by { a, b => moves[a].position.rank().cmp(moves[b].position.rank()).then(moves[a].id.cmp(moves[b].id)) }
+    std.text.join([moves[i].name.clone() for i in order], ", ")
+}
+
+priv fn count(mut into: Map<str, Vec<u64>>, name: str, column: u64, columns: u64) {
+    let old = into.get_cloned(name) ?? [0 for _ in 0..columns]
+    old[column] += 1
+    into.insert(name.clone(), move old)
+}
+
+priv fn ranked(counts: Map<str, Vec<u64>>, plans: u64, scored: bool) -> Vec<Tally> {
+    let out: Vec<Tally> = []
+    counts.for_each { name, split =>
+        let sum: u64 = 0
+        let score: u64 = 0
+        for i in 0..split.len() {
+            sum += split[i]
+            score += split[i] * if scored && i < 3 { 10 - i } else { 0 }
+        }
+        out.push(Tally { name: name.clone(), plans: sum, share: sum.to_f64() / std.num.max(plans, 1).to_f64(), split: split.clone(), score })
+    }
+    out.sort_by { a, b => b.score.cmp(a.score).then(b.plans.cmp(a.plans)).then(a.name.cmp(b.name)) }
+    out
+}
+
+/// How often each set of transfers comes up in gameweek `gw`.
+pub fn moves_in_week(plans: Vec<Plan>, gw: u32) -> WeekMoves {
+    let columns: u64 = 1
+    for p in plans { columns = std.num.max(columns, p.number.to_u64() + 1) }
+    let buys: Map<str, Vec<u64>> = Map.new()
+    let sells: Map<str, Vec<u64>> = Map.new()
+    let moves: Map<str, Vec<u64>> = Map.new()
+    let n: u64 = 0
+    for p in plans {
+        let .Some((bought, sold)) = p.moves_in(gw) else { continue }
+        n += 1
+        let i = p.number.to_u64()
+        count(mut buys, bought, i, columns)
+        count(mut sells, sold, i, columns)
+        count(mut moves, if bought == "No transfer" { bought.clone() } else { "$sold -> $bought" }, i, columns)
+    }
+    WeekMoves { gw, plans: n, buys: ranked(buys, n, true), sells: ranked(sells, n, true), moves: ranked(moves, n, true) }
+}
+
+/// The gameweeks of all plans, rising.
+pub fn weeks_of(plans: Vec<Plan>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in plans { for w in p.weeks { if !out.contains(w.gw) { out.push(w.gw) } } }
+    out.sort()
+    out
+}
+
+/// How often each player is bought (or sold) in each gameweek.
+pub fn moves_by_player(plans: Vec<Plan>, sold: bool) -> Vec<Tally> {
+    let weeks = weeks_of(plans)
+    let counts: Map<str, Vec<u64>> = Map.new()
+    for p in plans {
+        for w in p.weeks {
+            let column = weeks.find_index({ x => x == w.gw }) ?? 0
+            if w.buys.is_empty() { count(mut counts, "No transfer", column, weeks.len()) }
+            for m in if sold { w.sells } else { w.buys } { count(mut counts, m.name, column, weeks.len()) }
+        }
+    }
+    ranked(counts, plans.len(), false)
+}
+
+/// Who makes the squad in gameweek `gw`, for wildcards and new squads.
+pub fn squads_in_week(plans: Vec<Plan>, gw: u32) -> Vec<Popular> {
+    let place: Map<u32, u64> = Map.new()
+    let out: Vec<Popular> = []
+    for p in plans {
+        for w in p.weeks {
+            if w.gw != gw { continue }
+            for starts in [true, false] {
+                for x in if starts { w.lineup } else { w.bench } {
+                    let i = place.get(x.id) ?? out.len()
+                    if i == out.len() {
+                        place.insert(x.id, i)
+                        out.push(Popular { name: x.name.clone(), position: x.position, squads: 0, lineups: 0 })
+                    }
+                    out[i].squads += 1
+                    if starts { out[i].lineups += 1 }
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => a.position.rank().cmp(b.position.rank()).then(b.squads.cmp(a.squads)).then(b.lineups.cmp(a.lineups)) }
+    out
+}
+
+pub fn percent(share: f64) -> str { "${decimals(share * 100.0, 0)}%" }
+
+/// `list` as a table with a column for each entry of `columns`.
+pub fn tally_table(title: str, list: Vec<Tally>, columns: Vec<str>, top: Option<u64>) -> str {
+    let rows: Vec<Vec<str>> = []
+    let header: Vec<str> = [title.clone()]
+    for c in columns { header.push(c.clone()) }
+    header.push("PSB")
+    header.push("Score")
+    rows.push(move header)
+    for i in 0..std.num.min(top ?? list.len(), list.len()) {
+        let t: view Tally = list[i]
+        let row: Vec<str> = [t.name.clone()]
+        for n in t.split { row.push(if n == 0 { "" } else { "$n" }) }
+        row.push(percent(t.share))
+        row.push("${t.score}")
+        rows.push(move row)
+    }
+    table(rows)
+}
