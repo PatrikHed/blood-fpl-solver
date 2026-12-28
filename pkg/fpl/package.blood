@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     caps: [.Scheduler]
     deps: [
-        Dep { name: "linsolve", caps: [.Scheduler] }
+        Dep { name: "linsolve", caps: [.Scheduler], source: .Git { url: "https://github.com/PatrikHed/linsolve.git", branch: "main", path: "pkg/linsolve" } }
         Dep { name: "csv", source: .Blood }
     ]
 }

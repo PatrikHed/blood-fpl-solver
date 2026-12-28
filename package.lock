@@ -29,6 +29,16 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "linsolve"
+      url: "https://github.com/PatrikHed/linsolve.git"
+      version: "0.1.0"
+      ref: "refs/heads/main"
+      commit: "2a501be447b6c4f315728c742eb7de6a3b35a0bf"
+      hash: "blake3:6702739c049f744e457e29828ae28cb3eeea062e6ba0034d2c056032999b6cde"
+      path: "pkg/linsolve"
+      caps: [.Scheduler]
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

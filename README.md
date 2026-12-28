@@ -11,7 +11,7 @@ This is a fork of [open-fpl-solver](https://github.com/solioanalytics/open-fpl-s
 You need Blood 0.0.23. The workspace pins that version, and Blood downloads it if you have another one. You also need `curl`, which macOS and most Linux systems have.
 
 ```sh
-git clone --recurse-submodules https://github.com/PatrikHed/blood-fpl-solver.git
+git clone https://github.com/PatrikHed/blood-fpl-solver.git
 cd blood-fpl-solver
 blood run --release fpl_solver.main -- serve
 ```
@@ -73,7 +73,6 @@ Some things differ:
 | `pkg/fpl` | Settings, projections, the model and its answers. It cannot read files or use the network. |
 | `apps/fpl` | The command line, the FPL API and the web server |
 | `apps/fpl/web` | The web page. Plain HTML, CSS and JavaScript without a build step |
-| `vendor/linsolve` | LinSolve, as a Git submodule |
 
 ```sh
 blood check
