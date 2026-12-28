@@ -1,6 +1,6 @@
 # Settings
 
-Your settings go in `data/user_settings.json`, which the web interface also edits. The file only needs what differs from the defaults. `blood run fpl_solver.main -- settings` lists every setting with its default.
+Your settings go in `data/user_settings.json`, which the web interface also edits. Git ignores the file, and without it everything has its default. To start from the common settings, copy [user_settings.json.sample](user_settings.json.sample) to that name. The file only needs what differs from the defaults. `blood run fpl_solver.main -- settings` lists every setting with its default.
 
 On the command line, `--name value` overrides the file for one run: `--horizon 5 --use_wc [20]`. `--config FILE` reads more settings from a JSON file.
 

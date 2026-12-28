@@ -3,7 +3,8 @@
 .cache/
 *.part
 
-# Yours: projections, team and results
+# Yours: settings, projections, team and results
+data/user_settings.json
 data/*.csv
 data/team.json
 data/results/*
